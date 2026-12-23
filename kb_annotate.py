@@ -464,23 +464,21 @@ def as_list(x):
 
 
 def table_joins_md(db, owner, name):
-    """Doğrulanmış join'ler veritabanından: karşı tablo başına koşullar birlikte, en çok kullanılan üstte."""
-    personal = re.compile(kb.PERSONAL_REGEX)
+    """Join'ler veritabanından: karşı tablo başına, birlikte kullanılmış koşullar; en çok kullanılan üstte.
+    Farklı sorgulardan gelen farklı koşullar tek join'de birleştirilmez, "ya da" ile ayrı seçenek yazılır."""
+    personal, me = re.compile(kb.PERSONAL_REGEX), f"{owner}.{name}"
     groups = {}
-    for o1, t1, c1, o2, t2, c2, n_files, ev in db.execute(
-            """SELECT owner1, table1, col1, owner2, table2, col2, n_files, evidence FROM join_edges
-               WHERE (owner1=? AND table1=?) OR (owner2=? AND table2=?)""", (owner, name, owner, name)):
-        if (o1, t1) != (owner, name):
-            o1, t1, c1, o2, t2, c2 = o2, t2, c2, o1, t1, c1
-        g = groups.setdefault((o2, t2), {"conds": [], "n": 0, "ev": set()})
-        g["conds"].append(f"{c1} = {t2}.{c2}")
-        g["n"] = max(g["n"], n_files or 0)
-        g["ev"].add(ev)
+    for v in kb.join_variants(db, owner, name):
+        other, conds = (v["t2"], v["conds"]) if v["t1"] == me else (v["t1"], [(d, c) for c, d in v["conds"]])
+        groups.setdefault(other, []).append((v["n_files"], conds, v["evidence"]))
     core, pers = [], []
-    for (o2, t2), g in sorted(groups.items(), key=lambda kv: -kv[1]["n"]):
-        line = (f"- `{o2}.{t2}`: `" + " AND ".join(sorted(set(g["conds"]))) + f"` — {g['n']} dosya"
-                + (" (ara tablo üzerinden)" if g["ev"] == {"ara_tablo_uzerinden"} else ""))
-        (pers if personal.match(o2) else core).append(line)
+    for other, vs in sorted(groups.items(), key=lambda kv: -max(v[0] for v in kv[1])):
+        t2 = other.split(".", 1)[1]
+        vs.sort(key=lambda v: (-v[0], -sum(c == d for c, d in v[1]), -len(v[1]), v[1]))
+        line = f"- `{other}`: " + "; **ya da** ".join(
+            "`" + " AND ".join(f"{c} = {t2}.{d}" for c, d in conds) + f"` — {n} dosya"
+            + (" (ara tablo üzerinden)" if ev == "ara_tablo_uzerinden" else "") for n, conds, ev in vs[:4])
+        (pers if personal.match(other) else core).append(line)
     md = "## Nasıl join edilir (sorgulardan doğrulanmış)\n" + ("\n".join(core) or "- (doğrulanmış join yok)") + "\n"
     if pers:
         md += "\n**Kişisel şemalardaki tablolarla:**\n" + "\n".join(pers[:10]) + "\n"

@@ -26,6 +26,7 @@ import getpass
 import hashlib
 import html
 import io
+import itertools
 import json
 import os
 import re
@@ -686,6 +687,61 @@ def reanalyze(db):
     db.commit()
 
 
+def split_alternatives(pairs):
+    """Bir sorguda iki tablo arasında görülen kolon çiftlerini, birlikte (AND) kullanılabilecek gruplara ayırır.
+
+    Aynı kolon iki farklı kolonla eşleşmişse (müşteri ve kefil: CUSTOMER_ID = CUSTOMER_ID ve
+    GUARANTOR_ID = CUSTOMER_ID) bunlar tek join'in parçası değil, iki ayrı seçenektir.
+    Çakışmayan koşullar (ör. dönem eşitliği) her seçenekte yer alır."""
+    pairs = sorted(set(pairs))
+
+    def clash(p, q):
+        return p != q and (p[0] == q[0] or p[1] == q[1])
+
+    odd = [p for p in pairs if any(clash(p, q) for q in pairs)]
+    if not odd:
+        return [tuple(pairs)]
+    common = [p for p in pairs if p not in odd]
+    if len(odd) > 10:
+        return [tuple(sorted(common + [p])) for p in odd]
+    groups = [set(c) for n in range(len(odd), 0, -1) for c in itertools.combinations(odd, n)
+              if not any(clash(p, q) for p, q in itertools.combinations(c, 2))]
+    best = [g for g in groups if not any(g < other for other in groups)]
+    return [tuple(sorted(common + list(g))) for g in best]
+
+
+def join_variants(db, owner=None, name=None):
+    """Tablo çiftleri arasında ekibin sorgularında BİRLİKTE kullanılmış koşul grupları.
+
+    [{"t1", "t2", "conds": [(kolon1, kolon2)], "n_files", "evidence", "eski"}] döner. Bilgi tabanı eski sürümle
+    kurulduysa (join_variants tablosu yok) join_edges'ten yaklaşık olarak üretilir ve eski=True olur."""
+    out = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='join_variants'").fetchone():
+        sql, args = "SELECT owner1, table1, owner2, table2, conds, n_files, evidence FROM join_variants", ()
+        if owner:
+            sql, args = sql + " WHERE (owner1=? AND table1=?) OR (owner2=? AND table2=?)", (owner, name, owner, name)
+        for o1, t1, o2, t2, conds, n, ev in db.execute(sql, args):
+            out.append({"t1": f"{o1}.{t1}", "t2": f"{o2}.{t2}", "conds": [tuple(c) for c in json.loads(conds)],
+                        "n_files": n or 0, "evidence": ev, "eski": False})
+        return out
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='join_edges'").fetchone():
+        return out
+    sql, args = "SELECT owner1, table1, col1, owner2, table2, col2, n_files, evidence FROM join_edges", ()
+    if owner:
+        sql, args = sql + " WHERE (owner1=? AND table1=?) OR (owner2=? AND table2=?)", (owner, name, owner, name)
+    pairs = {}
+    for o1, t1, c1, o2, t2, c2, n, ev in db.execute(sql, args):
+        a, b = (o1, t1), (o2, t2)
+        if a > b:
+            a, b, c1, c2 = b, a, c2, c1
+        pairs.setdefault((a, b), {})[(c1, c2)] = (n or 0, ev)
+    for (a, b), conds in pairs.items():
+        for grp in split_alternatives(conds):
+            out.append({"t1": ".".join(a), "t2": ".".join(b), "conds": list(grp), "eski": True,
+                        "n_files": min(conds[c][0] for c in grp), "evidence": conds[grp[0]][1]})
+    return out
+
+
 def resolve_refs(db):
     """Tablo adlarını kataloğa eşler. Şemasız adlar (FROM X7) için sırayla: public synonym, adın tek bir şemada
     olması, aynı dosyada/nesnede şemasıyla geçen şemalar ("ev şemaları"), dosya yolundaki sicil klasörü."""
@@ -812,7 +868,7 @@ def resolve_refs(db):
                 found |= trace(sid, src, q2, n2, col, depth + 1)
         return found
 
-    edges = {}
+    edges, together = {}, {}
     for sid, q1, t1, c1, q2, t2, c2 in db.execute("SELECT * FROM snippet_joins").fetchall():
         for src in sources.get(sid, []) or [None]:
             direct = True
@@ -833,6 +889,22 @@ def resolve_refs(db):
             if src and not src.startswith(("view:", "plsql:", "vsql:")):
                 e[1].add(src)
             e[2] = e[2] or direct
+            pair = (c1, c2) if h1 <= h2 else (c2, c1)
+            together.setdefault((sid, src, *sorted((h1, h2))), {})[pair] = direct
+    variants = {}
+    for (sid, src, a, b), conds in together.items():
+        for grp in split_alternatives(conds):
+            v = variants.setdefault((*a, *b, json.dumps(grp)), [set(), set(), False])
+            v[0].add(sid)
+            if src and not src.startswith(("view:", "plsql:", "vsql:")):
+                v[1].add(src)
+            v[2] = v[2] or all(conds[c] for c in grp)
+    db.execute("DROP TABLE IF EXISTS join_variants")
+    db.execute("""CREATE TABLE join_variants(owner1 TEXT, table1 TEXT, owner2 TEXT, table2 TEXT, conds TEXT,
+                  n_queries INTEGER, n_files INTEGER, evidence TEXT)""")
+    db.executemany("INSERT INTO join_variants VALUES(?,?,?,?,?,?,?,?)",
+                   [(*k, len(v[0]), len(v[1]), "dogrudan" if v[2] else "ara_tablo_uzerinden")
+                    for k, v in variants.items()])
     db.execute("DROP TABLE IF EXISTS join_edges")
     db.execute("""CREATE TABLE join_edges(owner1 TEXT, table1 TEXT, col1 TEXT, owner2 TEXT, table2 TEXT, col2 TEXT,
                   n_queries INTEGER, n_files INTEGER, evidence TEXT)""")

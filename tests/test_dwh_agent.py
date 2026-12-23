@@ -208,3 +208,207 @@ def test_tablo_olustur_olcum_modunda_calismaz():
                                        "arguments": json.dumps({"tablo_adi": "T", "sql": "SELECT 1 FROM DUAL"})}}]
     assert core._process_calls(sess, ctx, calls, None, auto_approve=True) == "continue"
     assert sess.pending is None
+
+
+# ------------------- Yanlış sayı üreten hatalar için regresyon testleri -------------------
+class _Cur:
+    def __init__(self, conn):
+        self.conn, self.c, self.arraysize, self.prefetchrows = conn, conn.lite.cursor(), 0, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    description = property(lambda self: self.c.description)
+
+    def execute(self, sql, params=None):
+        self.conn.calisan.append(sql)
+        if sql.startswith("EXPLAIN"):
+            self.conn.agir = "BUYUK" in sql
+        elif "plan_table" in sql:
+            self.c.execute("SELECT ?, ?", (9e9, 9e9) if self.conn.agir else (1, 1))
+        else:
+            self.c.execute(sql, params or {})
+
+    def fetchmany(self, n):
+        return self.c.fetchmany(n)
+
+    def fetchone(self):
+        return self.c.fetchone()
+
+
+class _FakeOracle:
+    """SQLite üstünde küçük ambar: 10 kredi (bakiye 100), 5 müşteri, 10 kart, 2 şube."""
+    username, call_timeout = "a12345", 0
+
+    def __init__(self):
+        self.calisan, self.agir = [], False
+        self.lite = sqlite3.connect(":memory:", check_same_thread=False)
+        self.lite.create_function("TO_CHAR", 1, lambda v: None if v is None else str(v))
+        for sch in ("HIST", "EDW", "CARD", "LOOKUP"):
+            self.lite.execute(f"ATTACH ':memory:' AS {sch}")
+        self.lite.executescript("""CREATE TABLE HIST.LOANS(LOAN_ID, CUSTOMER_ID, GUARANTOR_ID, BRANCH_CD, BALANCE);
+            CREATE TABLE EDW.CUSTOMER(CUSTOMER_ID, SEGMENT_CD); CREATE TABLE HIST.BUYUK(X);
+            CREATE TABLE CARD.CARDS(CARD_NO, CUSTOMER_ID, BRANCH_CD, LIMIT_AMT);
+            CREATE TABLE LOOKUP.LU_BRANCH(BRANCH_CD, BRANCH_NAME); INSERT INTO HIST.BUYUK VALUES(1);
+            INSERT INTO LOOKUP.LU_BRANCH VALUES(0, 'A'), (1, 'B');""")
+        self.lite.executemany("INSERT INTO HIST.LOANS VALUES(?,?,?,?,100)", [(i, i % 5, (i + 1) % 5, i % 2) for i in range(10)])
+        self.lite.executemany("INSERT INTO EDW.CUSTOMER VALUES(?,?)", [(i, "KOBI" if i < 3 else "TICARI") for i in range(5)])
+        self.lite.executemany("INSERT INTO CARD.CARDS VALUES(?,?,?,50)", [(i, i % 5, i % 2) for i in range(10)])
+
+    def cursor(self):
+        return _Cur(self)
+
+    def rollback(self):
+        pass
+
+
+def _ambar():
+    """Join'leri gerçek script'lerden çıkarılmış bilgi tabanı."""
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.executescript(kb.SCHEMA_SQL)
+    tablolar = {("HIST", "LOANS", 1_000_000): {"LOAN_ID": 1_000_000, "CUSTOMER_ID": 400_000, "GUARANTOR_ID": 90_000,
+                                               "BRANCH_CD": 800, "BALANCE": None},
+                ("EDW", "CUSTOMER", 500_000): {"CUSTOMER_ID": 500_000, "SEGMENT_CD": 5},
+                ("CARD", "CARDS", 900_000): {"CARD_NO": 900_000, "CUSTOMER_ID": 450_000, "BRANCH_CD": 800, "LIMIT_AMT": 90},
+                ("LOOKUP", "LU_BRANCH", 800): {"BRANCH_CD": 800, "BRANCH_NAME": 800}}
+    for (o, t, n), cols in tablolar.items():
+        db.execute("INSERT INTO objects(owner, name, type, num_rows, personal) VALUES(?,?,'TABLE',?,0)", (o, t, n))
+        db.executemany("INSERT INTO columns(owner, table_name, column_id, column_name, data_type, num_distinct) "
+                       "VALUES(?,?,?,?,'NUMBER',?)", [(o, t, i, c, d) for i, (c, d) in enumerate(cols.items())])
+    scripts = ["SELECT 1 FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID",
+               "SELECT 2 FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.GUARANTOR_ID",
+               "SELECT 3 FROM CARD.CARDS k JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = k.CUSTOMER_ID"]
+    for i in range(6):   # şube join'i en sık kullanılan
+        scripts += [f"SELECT 1{i} FROM HIST.LOANS l JOIN LOOKUP.LU_BRANCH b ON b.BRANCH_CD = l.BRANCH_CD",
+                    f"SELECT 2{i} FROM CARD.CARDS k JOIN LOOKUP.LU_BRANCH b ON b.BRANCH_CD = k.BRANCH_CD"]
+    for i, s in enumerate(scripts):
+        kb.add_snippets(db, [s], f"s{i}.sql", "file", "2026-01-01")
+    kb.resolve_refs(db)
+    core.init_db(db)
+    return db
+
+
+def _senaryo(monkeypatch, *cagrilar):
+    it = iter(cagrilar)
+
+    def chat(messages, tools=None, no_think=False):
+        ad, args = next(it)
+        return {"content": "", "_finish": "tool_calls",
+                "tool_calls": [{"id": "c", "function": {"name": ad, "arguments": json.dumps(args)}}]}
+    monkeypatch.setattr(core, "llm_chat", chat)
+    monkeypatch.setattr(core, "log", lambda sess, ctx: None)
+
+
+SISEN = ("SELECT b.BRANCH_NAME, SUM(l.BALANCE) T FROM HIST.LOANS l JOIN LOOKUP.LU_BRANCH b ON b.BRANCH_CD = l.BRANCH_CD "
+         "JOIN CARD.CARDS k ON k.BRANCH_CD = b.BRANCH_CD GROUP BY b.BRANCH_NAME")
+
+
+def test_split_alternatives_ortak_kosulu_korur():
+    assert kb.split_alternatives([("ID", "ID"), ("DT", "DT")]) == [(("DT", "DT"), ("ID", "ID"))]
+    assert sorted(kb.split_alternatives([("CUST", "ID"), ("GUAR", "ID"), ("DT", "DT")])) == [
+        (("CUST", "ID"), ("DT", "DT")), (("DT", "DT"), ("GUAR", "ID"))]
+
+
+def test_join_yolu_farkli_scriptlerin_kosullarini_birlestirmez():
+    out = core.Ctx(_ambar()).join_yolu("HIST.LOANS", "EDW.CUSTOMER")
+    assert "SEÇENEK 1: HIST.LOANS.CUSTOMER_ID = EDW.CUSTOMER.CUSTOMER_ID (" in out
+    assert "SEÇENEK 2: HIST.LOANS.GUARANTOR_ID = EDW.CUSTOMER.CUSTOMER_ID (" in out
+    assert "CUSTOMER_ID AND" not in out
+    db = _ambar()                       # eski sürümle kurulmuş bilgi tabanı da çalışır
+    db.execute("DROP TABLE join_variants")
+    eski = core.Ctx(db).join_yolu("HIST.LOANS", "EDW.CUSTOMER")
+    assert "SEÇENEK 2" in eski and "eski sürümle" in eski
+
+
+def test_join_yolu_kod_tablosunu_kopru_yapmaz():
+    db = _ambar()
+    assert core.Ctx(db).join_yolu("HIST.LOANS", "CARD.CARDS").startswith("YOL: HIST.LOANS -> EDW.CUSTOMER -> CARD.CARDS")
+    db.execute("DELETE FROM join_variants WHERE table1='CUSTOMER' OR table2='CUSTOMER'")
+    out = core.Ctx(db).join_yolu("HIST.LOANS", "CARD.CARDS")
+    assert "güvenilir join yolu yok" in out and "KULLANMA" in out
+
+
+def test_sisen_toplam_yakalanir_dogru_toplam_uyarilmaz():
+    ctx = core.Ctx(_ambar(), _FakeOracle())
+    assert "TOPLAM ŞİŞMİŞ OLABİLİR" in ctx.sql_calistir(SISEN) and "5.0 kez" in ctx.runs[-1]["uyari"]
+    assert "TOPLAM ŞİŞMİŞ OLABİLİR" in ctx.tekillik_kontrol(SISEN, ["BRANCH_NAME"])
+    for dogru in [
+        "SELECT b.BRANCH_NAME, SUM(l.BALANCE) T FROM HIST.LOANS l JOIN LOOKUP.LU_BRANCH b ON b.BRANCH_CD = l.BRANCH_CD GROUP BY b.BRANCH_NAME",
+        "SELECT SUM(CASE WHEN c.SEGMENT_CD = 'KOBI' THEN 1 ELSE 0 END) N FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID",
+        "WITH k AS (SELECT CUSTOMER_ID, SUM(BALANCE) B FROM HIST.LOANS GROUP BY CUSTOMER_ID), m AS (SELECT CUSTOMER_ID, "
+        "SUM(LIMIT_AMT) L FROM CARD.CARDS GROUP BY CUSTOMER_ID) SELECT SUM(k.B) B, SUM(m.L) L FROM k JOIN m ON m.CUSTOMER_ID = k.CUSTOMER_ID",
+    ]:
+        out = ctx.sql_calistir(dogru)
+        assert out.startswith("sorgu_no=") and ctx.runs[-1]["uyari"] == "", out
+
+
+def test_agir_sorgu_kullanici_onayi_olmadan_calismaz(monkeypatch):
+    q = "SELECT X FROM HIST.BUYUK"
+    for cevap, calisti in (("Onaylandı, devam et.", True), ("tarih filtresi koy", False)):
+        conn = _FakeOracle()
+        sess, ctx = core.Session("x"), core.Ctx(_ambar(), conn)
+        _senaryo(monkeypatch, ("sql_calistir", {"sql": q, "zorla": True}),
+                 ("cevap_ver", {"cevap": "İşlem tamamlandı, sonuç 1.", "sorgu_no": 1 if calisti else 0}))
+        assert core.run(sess, ctx) == "waiting" and sess.pending["kind"] == "agir_sorgu"
+        assert q not in conn.calisan
+        assert core.resume(sess, ctx, cevap) == "done"
+        assert (q in conn.calisan) is calisti
+    conn = _FakeOracle()                # ölçüm modunda onaylayacak kimse yok
+    _senaryo(monkeypatch, ("sql_calistir", {"sql": q, "zorla": True}), ("cevap_ver", {"cevap": "Sorgu ağır, çalışmadı.", "sorgu_no": 0}))
+    core.run(core.Session("x"), core.Ctx(_ambar(), conn), auto_approve=True)
+    assert q not in conn.calisan
+
+
+def test_cevap_calisan_sorguya_baglanir(monkeypatch):
+    kobi = ("SELECT COUNT(*) N FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID "
+            "WHERE c.SEGMENT_CD = 'KOBI'")
+    sess, ctx = core.Session("x"), core.Ctx(_ambar(), _FakeOracle())
+    _senaryo(monkeypatch, ("sql_calistir", {"sql": kobi}), ("sql_calistir", {"sql": "SELECT DISTINCT SEGMENT_CD FROM EDW.CUSTOMER"}),
+             ("cevap_ver", {"cevap": "KOBİ segmentinde 7 kredi var.", "sql": "SELECT UYDURMA FROM HIST.LOANS"}),
+             ("cevap_ver", {"cevap": "KOBİ segmentinde 7 kredi var.", "sorgu_no": 1}),
+             ("cevap_ver", {"cevap": "KOBİ segmentinde 6 kredi var.", "sorgu_no": 1}))
+    assert core.run(sess, ctx) == "done"
+    assert sess.result["sql"] == kobi and sess.result["calisti"] and sess.result["uyari"] == ""
+    assert ctx.last_df.iloc[0, 0] == 6 and ctx.last_sql == kobi and sess.n_red == 2
+    # Model düzeltemezse cevap engellenmez, kullanıcı uyarılır
+    sess, ctx = core.Session("x"), core.Ctx(_ambar(), _FakeOracle())
+    _senaryo(monkeypatch, ("sql_calistir", {"sql": SISEN}), *[("cevap_ver", {"cevap": "A şubesinde 2500, B'de 2500.", "sorgu_no": 1})] * 3)
+    assert core.run(sess, ctx) == "done" and "şişmiş" in sess.result["uyari"]
+
+
+def test_number_missing_yuvarlama_ve_olcek():
+    for metin, deger in (("6,2 milyar TL", 6213455123.0), ("1.234.568 TL", 1234567.89), ("oran %3,4", 0.0341), ("1.250 adet", 1250)):
+        assert core.number_missing(metin, pd.DataFrame({"A": [deger]})) is None, metin
+    assert core.number_missing("12 kredi var", pd.DataFrame({"A": [13]})) == 13
+
+
+def test_olcum_karsilastirmasi():
+    df = pd.DataFrame
+    assert core.compare_results(df({"A": []}), df({"Z": []}))[:2] == ("İNCELE", None)
+    assert core.compare_results(df({"A": []}), df({"A": [1]}))[0] == "YANLIŞ"
+    assert core.compare_results(df({"A": [1234567.89]}), df({"A": [1234567.8900001]}))[0] == "DOĞRU"
+    assert core.compare_results(df({"A": [1234567.89]}), df({"A": [1234567]}))[0] == "İNCELE"
+    assert core.compare_results(df({"A": [6]}), df({"A": [7]}))[0] == "YANLIŞ"
+    assert core.compare_results(df({"S": [1, 2], "H": [2, 1], "N": [5, 6]}), df({"N": [5, 6], "H": [2, 1], "S": [1, 2]}))[0] == "DOĞRU"
+
+
+def test_check_select_plsql_fonksiyonunu_ve_gizlenmis_komutu_engeller():
+    kotu = ("WITH FUNCTION f(p VARCHAR2 DEFAULT '--') RETURN NUMBER IS BEGIN EXECUTE IMMEDIATE 'DROP TABLE T'; "
+            "RETURN 1; END; SELECT f FROM dual")
+    try:
+        core.check_select(kotu)
+        assert False, "Engellenmeliydi"
+    except ValueError:
+        pass
+    assert core.check_select("SELECT q'[a;b]' FROM T WHERE N = 'x--y; drop'")
+
+
+def test_genis_tabloda_joinler_modele_ulasir():
+    db = _ambar()
+    db.executemany("INSERT INTO columns(owner, table_name, column_id, column_name, data_type, comments) VALUES('HIST','LOANS',?,?,'NUMBER',?)",
+                   [(100 + i, f"RISK_PARAMETRE_KOLONU_{i}", "Kredi risk parametresi açıklaması " * 2) for i in range(150)])
+    kart = core.short(core.Ctx(db).tablo_karti("HIST.LOANS"), core.TOOL_OUTPUT_CHARS)
+    assert "CUSTOMER_ID = CUSTOMER_ID (1 dosya) YA DA GUARANTOR_ID = CUSTOMER_ID (1 dosya)" in kart

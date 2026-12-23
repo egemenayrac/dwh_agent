@@ -47,12 +47,15 @@ EXPORT_MAX_ROWS = 500_000      # "tüm sonucu Excel'e" için üst sınır
 EVAL_MAX_ROWS = 50_000         # ölçümde altın SQL ve ajan SQL'i için ortak üst sınır
 HEAVY_COST = 5_000_000         # EXPLAIN PLAN maliyeti bunu aşarsa uyarı
 HEAVY_ROWS = 50_000_000        # tahmini satır sayısı bunu aşarsa uyarı
+CHECK_MAX_SEC = 60             # çoğalma kontrolünün süre sınırı; asıl sorgu bundan uzun sürdüyse otomatik yapılmaz
+REFERENCE_MAX_ROWS = 2000      # bundan küçük tablo kod/referans tablosu sayılır, join köprüsü olamaz
 CTAS_TIMEOUT_MS = 30 * 60_000  # tablo oluşturma (CREATE TABLE AS SELECT) zaman aşımı
 # ======================================================================
 
 KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ibthink_anahtar.txt")
 KB_PATH = os.path.join(kb.KB_DIR, "kb.sqlite")
 LOG_PATH = os.path.join(kb.KB_DIR, "ajan_log.jsonl")
+DATE_COL_RE = re.compile(r"(?:^|_)(?:DT|DATE|TARIH|TARIHI|DONEM|PERIOD|YYYYMM|YYYYMMDD|PART_ID)$")
 PAUSE_TOOLS = {"plan_onayla", "kullaniciya_sor"}
 _HTTP_LOCAL = threading.local()
 _DB_LOCK = threading.Lock()
@@ -224,8 +227,25 @@ FORBIDDEN = re.compile(r"\b(insert|update|delete|merge|drop|alter|create|truncat
                        r"commit|rollback|lock|call|rename|purge|flashback)\b", re.I)
 
 
+# Metinler, tırnaklı adlar ve yorumlar TEK geçişte ayrılır: önce yorum silinirse '--' içeren bir metin, sorgunun
+# geri kalanını kontrolden saklayabilir.
+LITERAL_RE = re.compile(r"""n?q'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|([^\s\[{(<]).*?\1)'|'(?:''|[^'])*'|"[^"]*"|--[^\n]*|/\*.*?\*/""",
+                        re.S | re.I)
+
+
+def _strip_literals(sql):
+    return LITERAL_RE.sub(lambda m: "''" if m.group(0)[0] in "'qQnN" else
+                          (m.group(0) if m.group(0)[0] == '"' else " "), sql)
+
+
+def norm_sql(sql):
+    """Aynı sorgunun boşluk ve sondaki ; farklarını yok sayan karşılaştırma anahtarı."""
+    return re.sub(r"\s+", " ", (sql or "").strip().rstrip(";")).strip().upper()
+
+
 def check_select(sql):
-    """Sadece tek bir SELECT/WITH sorgusuna izin verir. Asıl koruma: veritabanı kullanıcısının salt okunur olması."""
+    """Sadece tek bir SELECT/WITH sorgusuna izin verir. Bağlantı kullanıcının kendi hesabıyla yapıldığı için (yazma
+    yetkisi olabilir) koruma bu kontroldedir."""
     s = (sql or "").strip().rstrip(";").strip()
     if not re.match(r"(?is)^(select|with)\b", s):
         raise ValueError("Sadece SELECT veya WITH ile başlayan sorgular çalıştırılabilir.")
@@ -240,7 +260,9 @@ def check_select(sql):
         raise
     except Exception:
         pass  # sqlglot bu Oracle sözdizimini çözemedi: kelime kontrolüne düş
-    clean = re.sub(r"'(?:''|[^'])*'", "''", re.sub(r"--[^\n]*|/\*.*?\*/", " ", s, flags=re.S))
+    clean = _strip_literals(s)
+    if re.search(r"\bwith\s+(function|procedure)\b", clean, re.I):
+        raise ValueError("Sorgu içinde PL/SQL fonksiyonu tanımlanamaz (WITH FUNCTION).")
     if ";" in clean:
         raise ValueError("Tek seferde tek sorgu çalıştırılabilir (';' kullanma).")
     m = FORBIDDEN.search(clean)
@@ -265,6 +287,103 @@ def explain_cost(conn, sql):
         except Exception:
             pass
         return None, None
+
+
+def _value_columns(node):
+    """Toplanan DEĞERİ belirleyen kolonlar. CASE/DECODE koşulundaki kolonlar değer değildir:
+    SUM(CASE WHEN c.SEGMENT = 'KOBI' THEN 1 ELSE 0 END) satır sayar, c tablosunu toplamaz."""
+    from sqlglot import exp
+    if isinstance(node, exp.Column):
+        return [node]
+    if isinstance(node, exp.Case):
+        parts = [i.args.get("true") for i in node.args.get("ifs") or []] + [node.args.get("default")]
+    elif type(node).__name__ == "DecodeCase":
+        e = node.expressions
+        parts = e[2::2] + (e[-1:] if len(e) % 2 == 0 else [])
+    elif isinstance(node, exp.Expression):
+        parts = list(node.iter_expressions())
+    else:
+        parts = []
+    return [c for p in parts if p is not None for c in _value_columns(p)]
+
+
+def fanout_checks(sql, is_table, columns_of):
+    """Join'li toplamlar için kontrol sorguları üretir: her tablonun satırı join sonrası kaç kez tekrarlanıyor?
+
+    Toplanmış sonuçta (GROUP BY) tekrar eden satır görünmez, ama tutarlar şişmiş olabilir. Bu yüzden aynı
+    FROM/JOIN/WHERE üzerinde toplamadan önce COUNT(satır kimliği) ile COUNT(DISTINCT satır kimliği) karşılaştırılır.
+    [{"sql", "kaynaklar": [(alias, tablo)], "olcumler": [(ifade, [alias] | None)]}] döner; None = satır sayımı."""
+    import sqlglot
+    from sqlglot import exp
+    tree = sqlglot.parse_one(sql, read="oracle")
+
+    def arg(node, key):   # sqlglot sürümüne göre "from" / "from_" ve "with" / "with_"
+        return node.args.get(key) or node.args.get(key + "_")
+
+    def up(x):
+        return (x or "").strip('"').upper()
+
+    has_agg = any(not isinstance(a.this, exp.Distinct) for a in tree.find_all(exp.Sum, exp.Avg, exp.Count))
+    root_with, checks = arg(tree, "with"), []
+    for sel in tree.find_all(exp.Select):
+        joins, frm = sel.args.get("joins") or [], arg(sel, "from")
+        if not joins or frm is None or not has_agg:
+            continue
+        own = [a for a in sel.find_all(exp.Sum, exp.Avg, exp.Count) if a.find_ancestor(exp.Select) is sel]
+        measures = [a for a in own if not isinstance(a.this, exp.Distinct)]
+        if own and not measures:
+            continue                       # yalnızca COUNT(DISTINCT ...): çoğalmadan etkilenmez
+        new = sel.copy()
+        for k in ("group", "having", "order", "limit", "offset", "distinct", "with", "with_", "hint", "into"):
+            new.set(k, None)
+        sources, exprs, ok = [], ["COUNT(*)"], True
+        for src in [arg(new, "from").this] + [j.this for j in new.args["joins"]]:
+            alias = src.alias_or_name
+            if not alias or not isinstance(src, (exp.Table, exp.Subquery)):
+                ok = False
+                break
+            q = '"' + alias + '"' if (src.args.get("alias") and src.args["alias"].this.args.get("quoted")) else alias
+            name = (f"{up(src.db)}.{up(src.name)}" if src.db else up(src.name)) if isinstance(src, exp.Table) else ""
+            if isinstance(src, exp.Table) and is_table(name) and not src.args.get("pivots"):
+                rid = f"{q}.ROWID"
+            else:                          # view, CTE ya da alt sorgu: ROWID yok, satır numarası ver
+                inner = src.copy()
+                inner.set("alias", None)
+                wrapped = sqlglot.parse_one(f"SELECT * FROM (SELECT Q__.*, ROW_NUMBER() OVER (ORDER BY NULL) AS RID__ "
+                                            f"FROM {inner.sql('oracle')} Q__) {q}", read="oracle")
+                src.replace(arg(wrapped, "from").this)
+                rid = f"{q}.RID__"
+            sources.append((up(alias), name or up(alias)))
+            exprs += [f"COUNT({rid})", f"COUNT(DISTINCT {rid})"]
+        if not ok:
+            continue
+        aliases = [a for a, _ in sources]
+
+        def owners(agg):
+            found = set()
+            for c in _value_columns(agg.this):
+                a = up(c.table)
+                if not a:
+                    hits = [x for x, t in sources if up(c.name) in columns_of(t)]
+                    a = hits[0] if len(hits) == 1 else ""
+                if a not in aliases:
+                    return None
+                found.add(a)
+            return sorted(found) or None
+
+        new.set("expressions", [sqlglot.parse_one(f"SELECT {e} FROM DUAL", read="oracle").expressions[0]
+                                for e in exprs])
+        text = new.sql("oracle")
+        ctes = []
+        for cte in (root_with.expressions if root_with is not None else []):
+            if any(x is sel for x in cte.find_all(exp.Select)):
+                break
+            ctes.append(cte.sql("oracle"))
+        if ctes:
+            text = "WITH " + ", ".join(ctes) + " " + text
+        checks.append({"sql": text, "kaynaklar": sources,
+                       "olcumler": [(short(a.sql("oracle"), 80), owners(a)) for a in measures] or [("", None)]})
+    return checks
 
 
 def fetch_df(conn, sql, max_rows):
@@ -309,22 +428,25 @@ TOOLS = [
         ["tablo"]),
     _fn("son_donem", "Dönemsel tablo ailesinin (ör. PD_MAPPING, SME_WL) en yeni tablosunu ve dönemlerini verir.",
         {"ad": S}, ["ad"]),
-    _fn("sql_calistir", "Oracle'da SELECT sorgusu çalıştırır, satır sayısını ve ilk satırları döner. Ağır sorguda "
-        "önce uyarı verir; kullanıcı onaylarsa zorla=true ile tekrar çağır.",
+    _fn("sql_calistir", "Oracle'da SELECT sorgusu çalıştırır, satır sayısını ve ilk satırları döner. Her çalışan "
+        "sorguya bir sorgu_no verir. Join'li toplamlarda satır çoğalmasını kendisi kontrol eder. Ağır sorguda uyarı "
+        "verir; hafifletemiyorsan zorla=true ile tekrar çağır, kullanıcıya onay ekranı açılır.",
         {"sql": S, "amac": S, "zorla": {"type": "boolean"}}, ["sql", "amac"]),
-    _fn("tekillik_kontrol", "Join'li sorgunun satırları çoğaltıp çoğaltmadığını kontrol eder: COUNT(*) ile anahtar "
-        "kolonların COUNT(DISTINCT) değerini karşılaştırır.",
+    _fn("tekillik_kontrol", "Sorgunun satırları çoğaltıp çoğaltmadığını kontrol eder: sonuçta anahtar kolonlar "
+        "tekrarlıyor mu ve join'li toplamlarda (SUM/COUNT/AVG) tablolar birden çok kez sayılıyor mu.",
         {"sql": S, "anahtar_kolonlar": {"type": "array", "items": S}}, ["sql", "anahtar_kolonlar"]),
     _fn("plan_onayla", "Karmaşık sorularda (2+ tablo, çok adımlı hesap, dönem karşılaştırması) SQL yazmadan önce "
         "planı kullanıcıya onaylatır. Kullanıcının cevabını döner.", {"plan": S}, ["plan"]),
     _fn("kullaniciya_sor", "Kullanıcıya soru sorar ve cevabını döner: tablo seçimini onaylatmak, belirsizliği "
-        "gidermek, ağır sorgu için izin almak.", {"soru": S}, ["soru"]),
+        "gidermek.", {"soru": S}, ["soru"]),
     _fn("tablo_olustur", "SADECE kullanıcı açıkça tablo oluşturmanı isterse: verilen SELECT'in sonucuyla "
         "kullanıcının KENDİ şemasında yeni bir tablo oluşturur (CREATE TABLE ... AS SELECT). Var olan tablonun "
         "üzerine yazmaz. Önce SELECT'i sql_calistir ile dene. Kullanıcı ekranda onaylayınca çalışır.",
         {"tablo_adi": S, "sql": S, "aciklama": S, "zorla": {"type": "boolean"}}, ["tablo_adi", "sql"]),
-    _fn("cevap_ver", "İş bitince çağrılır. Kısa Türkçe cevap, kullanılan nihai SQL (yoksa boş) ve varsayımlar.",
-        {"cevap": S, "sql": S, "varsayimlar": S}, ["cevap"]),
+    _fn("cevap_ver", "İş bitince çağrılır. Kısa Türkçe cevap, cevabın dayandığı sorgunun sorgu_no'su ve varsayımlar. "
+        "Ekrandaki tablo, Excel ve gösterilen SQL bu numaraya göre seçilir. Cevap bir sorguya dayanmıyorsa sorgu_no=0. "
+        "sql alanını yalnızca Oracle bağlantısı yokken, çalıştırılmamış SQL önermek için kullan.",
+        {"cevap": S, "sorgu_no": {"type": "integer"}, "sql": S, "varsayimlar": S}, ["cevap"]),
 ]
 
 
@@ -336,6 +458,8 @@ class Ctx:
         self.use_verified = use_verified
         self.last_df, self.last_sql, self.last_more = None, None, False
         self.created = []
+        self.runs = []             # çalışan sorgular: {"no", "sql", "df", "more", "uyari"}
+        self.approved_heavy = set()   # kullanıcının ekrandan onayladığı ağır sorgular
         self._graph = None
 
     # ---- yardımcılar ----
@@ -351,21 +475,76 @@ class Ctx:
                               (t,)).fetchone()
         return (row[0], t) if row else (None, t)
 
+    def tekil_mi(self, tablo, kolonlar):
+        """Bu kolonlar tabloda satırı tekil belirliyor mu? (True | False | None: bilinmiyor, ortalama satır)."""
+        o, n = tablo.split(".", 1)
+        cols = set(kolonlar)
+        for (k,) in self.db.execute("SELECT cols FROM keys WHERE owner=? AND table_name=? AND type IN ('P','U')",
+                                    (o, n)):
+            if k and set(k.split(",")) <= cols:
+                return True, 1.0
+        row = self.db.execute("SELECT num_rows FROM objects WHERE owner=? AND name=?", (o, n)).fetchone()
+        nd = [r[0] for r in self.db.execute(
+            f"SELECT num_distinct FROM columns WHERE owner=? AND table_name=? AND column_name IN "
+            f"({','.join('?' * len(cols))})", (o, n, *cols))]
+        if not row or not row[0] or not nd or any(not x for x in nd):
+            return None, None
+        if max(nd) >= 0.95 * row[0]:
+            return True, 1.0
+        if math.prod(nd) < 0.95 * row[0]:       # olası kombinasyon sayısı bile satır sayısından az
+            return False, row[0] / math.prod(nd)
+        return None, None
+
+    def _date_only(self, v):
+        """Tüm koşullar dönem/tarih eşitliği mi (ör. sadece AS_OF_DT = AS_OF_DT)? Bu, asıl anahtar değildir."""
+        def is_date(tablo, col):
+            t = self.db.execute("SELECT data_type FROM columns WHERE owner=? AND table_name=? AND column_name=?",
+                                (*tablo.split(".", 1), col)).fetchone()
+            return bool(DATE_COL_RE.search(col)) or bool(t and re.match(r"DATE|TIMESTAMP", t[0] or ""))
+        return all(is_date(v["t1"], c) and is_date(v["t2"], d) for c, d in v["conds"])
+
+    def _reference(self, tablo):
+        """Kod/referans tablosu mu? İki büyük tabloyu birbirine bağlayan köprü olarak kullanılamaz."""
+        o, n = tablo.split(".", 1)
+        if o.endswith("LOOKUP") or n.startswith("LU_"):
+            return True
+        row = self.db.execute("SELECT num_rows FROM objects WHERE owner=? AND name=?", (o, n)).fetchone()
+        return bool(row and row[0] and row[0] <= REFERENCE_MAX_ROWS)
+
     def graph(self):
         if self._graph is None:
             import networkx as nx
             g, personal = nx.Graph(), re.compile(kb.PERSONAL_REGEX)
-            for o1, t1, c1, o2, t2, c2, n in self.db.execute(
-                    "SELECT owner1, table1, col1, owner2, table2, col2, n_files FROM join_edges"):
-                a, b = f"{o1}.{t1}", f"{o2}.{t2}"
-                w = 1.0 / (1 + (n or 0)) + (0.5 if personal.match(o1) or personal.match(o2) else 0)
-                if g.has_edge(a, b):
-                    g[a][b]["conds"].append((a, c1, b, c2))
-                    g[a][b]["weight"] = min(g[a][b]["weight"], w)
-                else:
-                    g.add_edge(a, b, conds=[(a, c1, b, c2)], weight=w, n=n)
+            for v in kb.join_variants(self.db):
+                a, b = v["t1"], v["t2"]
+                v["tarih"] = self._date_only(v)
+                if not g.has_edge(a, b):
+                    g.add_edge(a, b, variants=[])
+                g[a][b]["variants"].append(v)
+            for a, b, e in g.edges(data=True):
+                e["variants"].sort(key=lambda v: (v["tarih"], -v["n_files"], -sum(c == d for c, d in v["conds"]),
+                                                  -len(v["conds"]), v["conds"]))
+                best = e["variants"][0]
+                many = (self.tekil_mi(a, [c for c, _ in best["conds"]])[0] is False
+                        and self.tekil_mi(b, [d for _, d in best["conds"]])[0] is False)
+                e["weight"] = (1.0 / (1 + best["n_files"]) + (0.5 if personal.match(a) or personal.match(b) else 0)
+                               + (2.0 if many else 0) + (5.0 if best["tarih"] else 0))
             self._graph = g
         return self._graph
+
+    def _join_satirlari(self, x, y, e):
+        """x -> y adımının koşulları; birden çok koşul grubu varsa ayrı seçenekler olarak."""
+        out = []
+        for i, v in enumerate(e["variants"][:4], 1):
+            conds = v["conds"] if v["t1"] == x else [(d, c) for c, d in v["conds"]]
+            uniq, avg = self.tekil_mi(y, [d for _, d in conds])
+            note = ("SADECE dönem eşitliği, anahtar değil; tek başına kullanma" if v["tarih"] else
+                    f"{y} tarafı tekil, satır çoğaltmaz" if uniq else
+                    f"DİKKAT: {y} tarafında koşula uyan ortalama ~{avg:,.0f} satır var, satır çoğalır" if avg and avg >= 1.5
+                    else "tekilliği bilinmiyor")
+            line = " AND ".join(f"{x}.{c} = {y}.{d}" for c, d in conds)
+            out.append((f"  SEÇENEK {i}: " if len(e["variants"]) > 1 else "  ") + f"{line} ({v['n_files']} dosyada; {note})")
+        return out
 
     # ---- araçlar ----
     def bilgi_ara(self, kelimeler):
@@ -447,6 +626,20 @@ class Ctx:
                 out.append(f"- {o}.{f}: {n} dönem, en yenisi {o}.{last}")
         return "\n".join(out)
 
+    def _kart_joinleri(self, me):
+        """Karttaki join bölümü. Kolonlardan önce yazılır: geniş tablolarda sondan kesilince kayboluyordu."""
+        g = self.graph()
+        if me not in g:
+            return []
+        out = ["\nEKİBİN SORGULARINDA GEÇEN JOIN'LER (koşulların tamamı için join_yolu):"]
+        for y in sorted(g[me], key=lambda y: -g[me][y]["variants"][0]["n_files"])[:12]:
+            parts = []
+            for v in g[me][y]["variants"][:3]:
+                conds = v["conds"] if v["t1"] == me else [(d, c) for c, d in v["conds"]]
+                parts.append(" AND ".join(f"{c} = {d}" for c, d in conds) + f" ({v['n_files']} dosya)")
+            out.append(f"- {y}: " + " YA DA ".join(parts))
+        return out
+
     def tablo_karti(self, tablo):
         db = self.db
         o, n = self.resolve(tablo)
@@ -484,6 +677,7 @@ class Ctx:
                 lk.setdefault(col, {})[code] = descr
         cols = db.execute("""SELECT column_name, data_type, num_distinct, comments FROM columns
                              WHERE owner=? AND table_name=? ORDER BY column_id""", (o, n)).fetchall()
+        out += self._kart_joinleri(f"{o}.{n}")
         out.append(f"\nKOLONLAR ({len(cols)}):")
         for c, t, nd, cm in cols[:150]:
             lo, hi, tv = prof.get(c, (None, None, None))
@@ -495,13 +689,6 @@ class Ctx:
                        + (f" değerler=[{tv}]" if tv else "") + (f" -- {short(cm, 80)}" if cm else ""))
         if len(cols) > 150:
             out.append(f"… ve {len(cols) - 150} kolon daha")
-        joins = db.execute("""SELECT owner1, table1, col1, owner2, table2, col2, n_files FROM join_edges
-                              WHERE (owner1=? AND table1=?) OR (owner2=? AND table2=?) ORDER BY n_files DESC LIMIT 20""",
-                           (o, n, o, n)).fetchall()
-        if joins:
-            out.append("\nDOĞRULANMIŞ JOIN'LER:")
-            for o1, t1, c1, o2, t2, c2, nf in joins:
-                out.append(f"- {o1}.{t1}.{c1} = {o2}.{t2}.{c2} ({nf} dosya)")
         fam = kb.family_of(n)
         if fam:
             f = db.execute("SELECT n_tables, last_table FROM families WHERE owner=? AND family=?", (o, fam)).fetchone()
@@ -510,21 +697,49 @@ class Ctx:
         return "\n".join(out)
 
     def join_yolu(self, tablo1, tablo2):
+        import itertools
         import networkx as nx
         a, b = ("{}.{}".format(*self.resolve(t)) for t in (tablo1, tablo2))
         g = self.graph()
         if a not in g or b not in g:
             eksik = [x for x in (a, b) if x not in g]
             return f"{', '.join(eksik)} için doğrulanmış join yok. Ortak kolon adlarına bakıp kullanıcıya sor."
+        # Kod tabloları (şube, segment ...) ve sadece tarihle kurulan bağlar köprü olamaz: iki tabloyu bunlar
+        # üzerinden bağlamak her satırı aynı şubedeki/gündeki tüm satırlarla eşler.
+        ok = nx.Graph()
+        ok.add_nodes_from((a, b))
+        ref = {n: self._reference(n) for n in g.nodes}
+        ok.add_edges_from((x, y, e) for x, y, e in g.edges(data=True)
+                          if not e["variants"][0]["tarih"] and not (ref[x] and x not in (a, b))
+                          and not (ref[y] and y not in (a, b)))
         try:
-            path = nx.shortest_path(g, a, b, weight="weight")
+            paths = list(itertools.islice(nx.shortest_simple_paths(ok, a, b, weight="weight"), 3))
         except nx.NetworkXNoPath:
-            return f"{a} ile {b} arasında doğrulanmış join yolu yok."
+            msg = f"{a} ile {b} arasında güvenilir join yolu yok."
+            if nx.has_path(g, a, b):
+                via = nx.shortest_path(g, a, b, weight="weight")
+                msg += (f" Tek bağlantı {' -> '.join(via)}; bu yol bir kod tablosundan ya da yalnızca tarih "
+                        f"eşitliğinden geçiyor, KULLANMA (satırları çoğaltır, toplamları şişirir).")
+            return msg + " Doğru bağlantıyı kullaniciya_sor ile sor."
+        path = paths[0]
         out = [f"YOL: {' -> '.join(path)}"]
+        secenek = False
         for x, y in zip(path, path[1:]):
-            e = g[x][y]
-            conds = " AND ".join(f"{p}.{c} = {q}.{d}" for p, c, q, d in e["conds"])
-            out.append(f"- {x} ile {y}: {conds} ({e.get('n')} dosyada kullanılmış)")
+            out.append(f"- {x} ile {y}:")
+            out += self._join_satirlari(x, y, g[x][y])
+            secenek = secenek or len(g[x][y]["variants"]) > 1
+        if secenek:
+            out.append("SEÇENEKLER birbirinin alternatifidir: aynı join'de AND ile BİRLEŞTİRME, soruya uyan TEK seçeneği "
+                       "kullan. Fark iş anlamındaysa (ör. müşteri mi kefil mi) kullaniciya_sor ile sor.")
+        if len(path) > 2:
+            out.append(f"Bu yol ara tablodan geçiyor: {a} ve {b} tutarlarını aynı SELECT'te toplama. Her birini önce "
+                       f"kendi CTE'sinde ortak anahtara göre topla, sonra birleştir.")
+            other = [" -> ".join(p) for p in paths[1:] if len(p) <= len(path)]
+            if other:
+                out.append("Diğer olası yollar: " + "; ".join(other))
+        if any(v["eski"] for x, y in zip(path, path[1:]) for v in g[x][y]["variants"]):
+            out.append("NOT: Bilgi tabanı eski sürümle kurulmuş; koşulların birlikte mi yoksa ayrı sorgularda mı "
+                       "kullanıldığı kesin değil. Emin değilsen kullanıcıya sor.")
         return "\n".join(out)
 
     def koken(self, tablo):
@@ -545,27 +760,91 @@ class Ctx:
             return f"'{ad}' adında dönemsel tablo ailesi bulunamadı."
         return "\n".join(f"{o}.{f}: {n} dönem, ilk {o}.{first}, EN YENİ {o}.{last}" for o, f, n, first, last in rows)
 
+    def agir_uyarisi(self, sql):
+        """Sorgu ağırsa ve kullanıcı ekrandan onaylamadıysa açıklama metni, değilse None."""
+        if norm_sql(sql) in self.approved_heavy:
+            return None
+        cost, card = explain_cost(self.conn, sql)
+        if (cost and cost > HEAVY_COST) or (card and card > HEAVY_ROWS):
+            return f"tahmini maliyet {cost:,.0f}, tahmini satır {card or 0:,.0f}" if cost else f"tahmini satır {card:,.0f}"
+        return None
+
+    def cogalma_kontrol(self, sql):
+        """Join'li toplamlarda satır çoğalması. (uyarılar, bilgiler) döner; kontrol edilemezse hata fırlatır."""
+        def is_table(t):
+            o, n = self.resolve(t)
+            row = self.db.execute("SELECT type FROM objects WHERE owner=? AND name=?", (o, n)).fetchone() if o else None
+            return bool(row and row[0] == "TABLE" and (t == f"{o}.{n}"))
+
+        def columns_of(t):
+            o, n = self.resolve(t)
+            return {r[0] for r in self.db.execute("SELECT column_name FROM columns WHERE owner=? AND table_name=?", (o, n))}
+        warn, info = [], []
+        for c in fanout_checks(sql, is_table, columns_of):
+            agir = self.agir_uyarisi(c["sql"]) if norm_sql(sql) not in self.approved_heavy else None
+            if agir:
+                raise RuntimeError(f"kontrol sorgusu ağır ({agir})")
+            old = getattr(self.conn, "call_timeout", 0)
+            self.conn.call_timeout = CHECK_MAX_SEC * 1000   # kontrol, asıl sorguyu bekletmesin
+            try:
+                row = [int(x or 0) for x in fetch_df(self.conn, c["sql"], 1)[0].iloc[0].tolist()]
+            finally:
+                self.conn.call_timeout = old
+            if not row[0]:
+                continue
+            factor = {a: (row[1 + 2 * i] / row[2 + 2 * i] if row[2 + 2 * i] else 1.0)
+                      for i, (a, _) in enumerate(c["kaynaklar"])}
+            names = dict(c["kaynaklar"])
+            for text, owners in c["olcumler"]:
+                f = min(factor[a] for a in (owners or factor))
+                if f <= 1.0001:
+                    continue
+                if owners:
+                    warn.append(f"{text}: {', '.join(names[a] for a in owners)} satırları ortalama {f:.1f} kez sayılıyor")
+                else:
+                    warn.append(f"{text or 'Birleştirme'}: çoktan-çoğa join, hiçbir tablonun satırı tekil değil "
+                                f"(en az {f:.1f} kez tekrar)")
+            rep = [f"{names[a]} {f:.1f} kez" for a, f in factor.items() if f > 1.0001]
+            if rep:
+                info.append("Join sonrası ortalama satır tekrarı: " + ", ".join(rep) + ". Bu tabloların tutarlarını "
+                            "bu join'in üstünde toplama.")
+        return warn, info
+
     def sql_calistir(self, sql, amac="", zorla=False):
+        """zorla tek başına yetmez: ağır sorgu ancak kullanıcı ekrandan onayladıysa (approved_heavy) çalışır."""
         if self.conn is None:
             return "Oracle bağlantısı yok. Kullanıcıdan sol paneldeki 'Bağlan' ile bağlanmasını iste."
         try:
             s = check_select(sql)
         except ValueError as e:
             return f"ÇALIŞTIRILMADI: {e}"
-        if not zorla:
-            cost, card = explain_cost(self.conn, s)
-            if (cost and cost > HEAVY_COST) or (card and card > HEAVY_ROWS):
-                return (f"UYARI: Sorgu ağır görünüyor (tahmini maliyet {cost}, tahmini satır {card}). Tarih/PART_ID "
-                        f"filtresi eklemeyi dene ya da kullanıcıya sorup onay alırsan zorla=true ile çalıştır.")
+        agir = self.agir_uyarisi(s)
+        if agir:
+            return (f"UYARI: Sorgu ağır görünüyor ({agir}), ÇALIŞTIRILMADI. Tarih/PART_ID filtresi eklemeyi dene; "
+                    f"hafifletemiyorsan zorla=true ile tekrar çağır, kullanıcıya onay ekranı açılır.")
         t0 = time.time()
         try:
             df, more = fetch_df(self.conn, s, SHOW_ROWS)
         except Exception as e:
             return f"ORACLE HATASI: {str(e)[:600]}"
+        sec = time.time() - t0
+        run_ = {"no": len(self.runs) + 1, "sql": s, "df": df, "more": more, "uyari": ""}
+        self.runs.append(run_)
         self.last_df, self.last_sql, self.last_more = df, s, more
         head = df.head(MODEL_ROWS).to_string(index=False, max_colwidth=40)
-        return (f"{len(df)}{'+ (ilk ' + str(SHOW_ROWS) + ')' if more else ''} satır, {len(df.columns)} kolon, "
-                f"{time.time() - t0:.1f} sn.\nKolonlar: {', '.join(df.columns)}\nİlk satırlar:\n{head}")
+        out = (f"sorgu_no={run_['no']}. {len(df)}{'+ (ilk ' + str(SHOW_ROWS) + ')' if more else ''} satır, "
+               f"{len(df.columns)} kolon, {sec:.1f} sn.\nKolonlar: {', '.join(df.columns)}\nİlk satırlar:\n{head}")
+        if sec > CHECK_MAX_SEC:
+            return "ÇOĞALMA KONTROLÜ yapılmadı (sorgu uzun sürdü); join'li toplam varsa tekillik_kontrol çağır.\n" + out
+        try:
+            warn, info = self.cogalma_kontrol(s)
+        except Exception as e:
+            return f"ÇOĞALMA KONTROLÜ yapılamadı ({str(e)[:120]}).\n" + out
+        if warn:
+            run_["uyari"] = "Toplam şişmiş olabilir. " + "; ".join(warn) + "."
+            return (f"DİKKAT, TOPLAM ŞİŞMİŞ OLABİLİR: {'; '.join(warn)}.\nBu sonucu cevap olarak VERME. Her tabloyu önce "
+                    f"kendi CTE'sinde anahtara göre topla, sonra birleştir ya da join koşulunu düzelt.\n" + out)
+        return "\n".join([out] + info)
 
     def tablo_hazirla(self, tablo_adi, sql, aciklama="", zorla=False):
         """tablo_olustur için kontroller; (hazırlık sözlüğü, None) ya da (None, hata metni) döner."""
@@ -592,10 +871,11 @@ class Ctx:
         if var:
             return None, f"ÇALIŞTIRILMADI: {own}.{ad} zaten var. Üzerine yazılmaz; kullanıcıdan başka bir ad iste."
         cost, card = explain_cost(self.conn, s)
-        if not zorla and ((cost and cost > HEAVY_COST) or (card and card > HEAVY_ROWS)):
-            return None, (f"UYARI: Sorgu ağır görünüyor (tahmini maliyet {cost}, tahmini satır {card}). Filtre ekle "
-                          f"ya da kullanıcı onaylarsa zorla=true ile tekrar çağır.")
-        return {"owner": own, "ad": ad, "sql": s, "aciklama": aciklama or "", "satir_tahmini": card}, None
+        agir = bool((cost and cost > HEAVY_COST) or (card and card > HEAVY_ROWS))
+        if agir and not zorla:
+            return None, (f"UYARI: Sorgu ağır görünüyor (tahmini maliyet {cost}, tahmini satır {card}). Filtre ekle; "
+                          f"hafifletemiyorsan zorla=true ile tekrar çağır (onay ekranında kullanıcıya belirtilir).")
+        return {"owner": own, "ad": ad, "sql": s, "aciklama": aciklama or "", "satir_tahmini": card, "agir": agir}, None
 
     def tablo_olustur_calistir(self, p):
         """Kullanıcı onayından sonra CREATE TABLE ... AS SELECT çalıştırır (yalnızca kendi şemasında, yeni tablo)."""
@@ -626,15 +906,26 @@ class Ctx:
         keys = [re.sub(r"[^A-Za-z0-9_$#]", "", k) for k in anahtar_kolonlar or []][:5]
         if not keys:
             return "Anahtar kolon ver."
-        expr = " || '~' || ".join(f'TO_CHAR("{k.upper()}")' for k in keys)
+        agir = self.agir_uyarisi(s)
+        if agir:
+            return f"UYARI: Sorgu ağır görünüyor ({agir}), kontrol ÇALIŞTIRILMADI. Önce tarih/dönem filtresiyle daralt."
+        # Baştaki '~': anahtar NULL olsa da sayılır (COUNT(DISTINCT NULL) = 0 olduğu için yanlış alarm veriyordu).
+        expr = "'~' || " + " || '~' || ".join(f'TO_CHAR("{k.upper()}")' for k in keys)
         try:
             df, _ = fetch_df(self.conn, f"SELECT COUNT(*) N, COUNT(DISTINCT {expr}) D FROM ({s})", 1)
         except Exception as e:
             return f"ORACLE HATASI: {str(e)[:400]}"
         n, d = int(df.iloc[0, 0]), int(df.iloc[0, 1])
-        return (f"Toplam satır {n}, tekil anahtar {d}. " +
-                ("Satır çoğalması YOK." if n == d else f"DİKKAT: {n - d} satır fazlalık var; join koşulu ya da tarih "
-                                                       f"filtresi eksik olabilir."))
+        out = [f"Sonuçta {n} satır, {d} tekil anahtar. " +
+               ("Sonuç satırları tekrar etmiyor." if n == d else
+                f"DİKKAT: {n - d} satır fazlalık var; join koşulu ya da tarih filtresi eksik olabilir.")]
+        try:
+            warn, info = self.cogalma_kontrol(s)
+            out += [f"DİKKAT, TOPLAM ŞİŞMİŞ OLABİLİR: {'; '.join(warn)}."] if warn else []
+            out += info or ([] if warn else ["Join'li toplamlarda satır çoğalması YOK."])
+        except Exception as e:
+            out.append(f"Join'li toplamların şişip şişmediği KONTROL EDİLEMEDİ ({str(e)[:120]}).")
+        return "\n".join(out)
 
 
 # ------------------------------ Ajan döngüsü ------------------------------
@@ -650,10 +941,12 @@ araçlarla çalışırsın. Bugünün tarihi: {today}. Veritabanında sadece oku
    ile 3-6 maddelik bir plan sun ve kullanıcının cevabına göre ilerle.
 5. Seçtiğin tablolardan emin değilsen (kart yok, kanıt zayıf, birden çok aday var) kullaniciya_sor ile onaylat.
 6. Tarihçe/snapshot tablolarında (AS_OF_DT, PART_ID vb.) mutlaka tarih veya dönem filtresi koy.
-7. sql_calistir ile çalıştır. Join'li sorgularda tekillik_kontrol ile satır çoğalmasını kontrol et.
+7. sql_calistir ile çalıştır. "TOPLAM ŞİŞMİŞ OLABİLİR" uyarısı gelirse o sonucu kullanma, sorguyu düzelt. Satır
+   listesi dönen join'li sorgularda ayrıca tekillik_kontrol çağır.
 8. Hata gelirse nedenini düşünüp düzelt ve tekrar dene. Sonucun mantıklı olduğunu kontrol et.
 9. Sadece tablo/kolon anlamı soruluyorsa SQL çalıştırma; kart bilgisiyle cevapla.
-10. Bitince cevap_ver çağır: 3-10 satırlık tam bir Türkçe cevap (ana sonuç rakamlarla), nihai SQL ve varsayımlar.
+10. Bitince cevap_ver çağır: 3-10 satırlık tam bir Türkçe cevap (ana sonuç rakamlarla), cevabın dayandığı sorgunun
+    sorgu_no'su ve varsayımlar. Rakamları o sorgunun sonucundan aynen al.
     Sonuç tablosunu cevaba kopyalama; tablo ekranda ve Excel'de zaten görünüyor. Kullanıcının istemediği
     kırılımı (ör. ay bazında) ekleme; gerekirse sadece öner.
 11. Kullanıcı açıkça "tablo oluştur / tabloya yaz / kaydet" derse: önce SELECT'i sql_calistir ile dene, sonra
@@ -690,6 +983,7 @@ class Session:
                          {"role": "user", "content": question}]
         self.steps, self.pending, self.result = [], None, None
         self.status, self.error, self.n_llm = "new", None, 0
+        self.n_red = 0             # cevap_ver kaç kez geri çevrildi (çalışan sorguyla uyuşmadığı için)
         self.started = time.time()
 
 
@@ -703,6 +997,87 @@ def _exec_tool(ctx, name, args):
         return f"Hatalı parametre: {e}"
     except Exception as e:
         return f"Araç hatası: {type(e).__name__}: {str(e)[:300]}"
+
+
+def _numbers(text):
+    """Metindeki sayılar; Türkçe (1.234,5) ve İngilizce (1,234.5) yazımın ikisi de denenir."""
+    out = set()
+    for tok in re.findall(r"\d[\d.,]*", text or ""):
+        tok = tok.strip(".,")
+        for t in (tok.replace(".", "").replace(",", "."), tok.replace(",", "")):
+            try:
+                out.add(float(t))
+            except ValueError:
+                pass
+    return out
+
+
+def number_missing(cevap, df):
+    """Tek satırlık sonuçtaki sayı cevapta geçmiyorsa o sayı, sorun yoksa None (yuvarlama ve bin/milyon/% serbest)."""
+    if df is None or len(df) != 1:
+        return None
+    vals = [float(v) for v in df.iloc[0] if (isinstance(v, (int, float)) or type(v).__name__ in ("Decimal", "int64",
+            "float64")) and not isinstance(v, bool) and not math.isnan(float(v))]
+    if not vals or any(v == 0 for v in vals):
+        return None
+    nums = _numbers(cevap)
+    for v in map(abs, vals):
+        for n in nums:
+            if abs(n - v) <= (0 if v == int(v) and v < 1000 else 0.005 * v):
+                return None
+            if any(abs(n * k - v) <= 0.01 * v for k in (0.01, 1e3, 1e6, 1e9)):
+                return None
+    return vals[0]
+
+
+def _result(sess, ctx, args):
+    """cevap_ver'i gerçekten çalışmış bir sorguya bağlar; (sonuç, None) ya da (None, modele düzeltme mesajı) döner.
+
+    Ekrandaki tablo, Excel, 👍 ile kaydedilen SQL ve ölçüm hep bu sorgudan gelir. Model iki kez düzeltemezse cevap
+    engellenmez ama kullanıcıya uyarı gösterilir."""
+    cevap, sql, uyari = str(args.get("cevap") or ""), str(args.get("sql") or "").strip(), []
+    try:
+        no = int(args["sorgu_no"]) if args.get("sorgu_no") not in (None, "") else None
+    except (TypeError, ValueError):
+        no = None
+    son_sans = sess.n_red >= 2
+    run_ = next((r for r in ctx.runs if r["no"] == no), None)
+    if run_ is None and sql:
+        run_ = next((r for r in reversed(ctx.runs) if norm_sql(r["sql"]) == norm_sql(sql)), None)
+    if run_ is None and ctx.runs and no != 0:
+        if len(ctx.runs) == 1 and not sql and no is None:
+            run_ = ctx.runs[0]
+        elif not son_sans:
+            return None, ("Cevabın hangi sorguya dayandığı belli değil"
+                          + (" (verdiğin SQL çalıştırılmadı)" if sql else "") + ". cevap_ver'i sorgu_no ile tekrar çağır. "
+                          "Çalışan sorgular: " + "; ".join(f"{r['no']}: {short(norm_sql(r['sql']), 120)}" for r in ctx.runs[-6:])
+                          + ". Farklı bir SQL gerekiyorsa önce sql_calistir ile çalıştır; cevap sorguya dayanmıyorsa sorgu_no=0.")
+        else:
+            run_ = ctx.runs[-1]
+            uyari.append("Ajan cevabın hangi sorguya dayandığını belirtmedi; aşağıdaki tablo ve SQL en son çalışan "
+                         "sorguya ait. Cevaptaki rakamları tabloyla karşılaştır.")
+    elif run_ is None and sql and ctx.conn is not None and not son_sans:
+        return None, "Bu SQL çalıştırılmadı. Önce sql_calistir ile çalıştır, sonra cevap_ver'i sorgu_no ile çağır."
+    if run_ is not None:
+        eksik = number_missing(cevap, run_["df"])
+        if eksik is not None:
+            if not son_sans:
+                return None, (f"Cevaptaki rakam sorgu sonucuyla uyuşmuyor: sorgu_no={run_['no']} sonucu {eksik:g}, ama "
+                              f"cevapta geçmiyor. Sonucu kontrol edip cevap_ver'i doğru rakamla tekrar çağır.")
+            uyari.append(f"Sorgu sonucundaki {eksik:g} değeri cevap metninde geçmiyor; tabloya güven.")
+        if run_["uyari"]:
+            if not son_sans:
+                return None, (f"sorgu_no={run_['no']} için {run_['uyari']} Bu sonuçla cevap verme: tabloları ayrı ayrı "
+                              f"toplayıp birleştir, yeniden çalıştır ve yeni sorgu_no ile cevap ver.")
+            uyari.append(run_["uyari"])
+        ctx.last_df, ctx.last_sql, ctx.last_more = run_["df"], run_["sql"], run_["more"]
+        sql = run_["sql"]
+    else:
+        ctx.last_df, ctx.last_sql, ctx.last_more = None, None, False
+        if sql:
+            uyari.append("Bu SQL çalıştırılmadı, sadece öneridir.")
+    return {"cevap": cevap, "sql": sql, "varsayimlar": args.get("varsayimlar", "") or "", "calisti": run_ is not None,
+            "uyari": " ".join(uyari)}, None
 
 
 def _process_calls(sess, ctx, calls, on_step, auto_approve):
@@ -723,8 +1098,13 @@ def _process_calls(sess, ctx, calls, on_step, auto_approve):
             sess.steps.append({"arac": name, "girdi": short(args.get("cevap"), 300), "cikti": msg})
             continue
         if name == "cevap_ver":
-            sess.result = {"cevap": args.get("cevap", ""), "sql": args.get("sql") or ctx.last_sql or "",
-                           "varsayimlar": args.get("varsayimlar", "")}
+            res, msg = _result(sess, ctx, args)
+            if msg:
+                sess.n_red += 1
+                sess.messages.append({"role": "tool", "tool_call_id": c["id"], "content": msg})
+                sess.steps.append({"arac": name, "girdi": short(args.get("cevap"), 300), "cikti": msg})
+                continue
+            sess.result = res
             sess.messages.append({"role": "tool", "tool_call_id": c["id"], "content": "Cevap kaydedildi."})
             sess.steps.append({"arac": name, "girdi": "", "cikti": str(args.get("cevap") or "")})
             return "done"
@@ -739,6 +1119,7 @@ def _process_calls(sess, ctx, calls, on_step, auto_approve):
                     on_step(sess.steps[-1])
                 continue
             tahmin = f" (tahmini {int(prep['satir_tahmini']):,} satır)" if prep["satir_tahmini"] else ""
+            tahmin += " — **AĞIR SORGU**, uzun sürebilir" if prep.get("agir") else ""
             text = (f"Ajan şemanda yeni bir tablo oluşturmak istiyor: **{prep['owner']}.{prep['ad']}**{tahmin}\n\n"
                     f"{prep['aciklama']}\n\n```sql\nCREATE TABLE {prep['owner']}.{prep['ad']} AS\n{prep['sql']}\n```\n"
                     f"Onaylarsan oluşturulur. İstemiyorsan düzeltmeni yazıp 'Düzeltmeyi gönder'e bas.")
@@ -748,10 +1129,34 @@ def _process_calls(sess, ctx, calls, on_step, auto_approve):
             if on_step:
                 on_step(sess.steps[-1])
             return "waiting"
+        if name == "sql_calistir" and args.get("zorla") and ctx.conn is not None:
+            # zorla=true sorguyu çalıştırmaz, kullanıcıya onay ekranı açar.
+            try:
+                agir = ctx.agir_uyarisi(check_select(args.get("sql")))
+            except ValueError:
+                agir = None                # geçersiz sorgu: aşağıda sql_calistir nedenini söyler
+            if agir and auto_approve:
+                out = f"UYARI: Sorgu ağır ({agir}). Ölçüm modunda ağır sorgu çalıştırılmaz; filtreyle daralt."
+                sess.messages.append({"role": "tool", "tool_call_id": c["id"], "content": out})
+                sess.steps.append({"arac": name, "girdi": json.dumps(args, ensure_ascii=False), "cikti": out})
+                continue
+            if agir:
+                text = (f"Ajan ağır bir sorgu çalıştırmak istiyor ({agir}).\n\n{args.get('amac') or ''}\n\n"
+                        f"```sql\n{args.get('sql')}\n```\nOnaylarsan çalışır. İstemiyorsan düzeltmeni yazıp "
+                        f"'Düzeltmeyi gönder'e bas.")
+                sess.pending = {"call_id": c["id"], "kind": "agir_sorgu", "text": text, "rest": calls[i + 1:],
+                                "args": args}
+                sess.steps.append({"arac": name, "girdi": json.dumps(args, ensure_ascii=False),
+                                   "cikti": "(kullanıcı onayı bekleniyor: ağır sorgu)"})
+                if on_step:
+                    on_step(sess.steps[-1])
+                return "waiting"
         if name in PAUSE_TOOLS:
             text = args.get("plan") or args.get("soru") or ""
             if auto_approve:
-                answer = "Onaylandı, devam et."
+                answer = ("Onaylandı, devam et." if name == "plan_onayla" else
+                          "Ölçüm modu: cevap verecek kullanıcı yok. Sorudaki bilgiyle en makul yorumu seç, "
+                          "varsayimlar alanına yaz ve devam et.")
                 sess.messages.append({"role": "tool", "tool_call_id": c["id"], "content": answer})
                 sess.steps.append({"arac": name, "girdi": text, "cikti": answer})
                 continue
@@ -790,7 +1195,8 @@ def run(sess, ctx, on_step=None, auto_approve=False):
                              "function": {"name": fn.get("name"),
                                           "arguments": raw if isinstance(raw, str) else json.dumps(raw)}})
             if not norm:
-                sess.result = {"cevap": content, "sql": ctx.last_sql or "", "varsayimlar": ""}
+                sess.n_red = 2             # cevap_ver çağrılmadan düz metinle bitti: geri çevirme, uyarıyla göster
+                sess.result, _ = _result(sess, ctx, {"cevap": content})
                 sess.status = "done"
                 return finish(sess, ctx)
             sess.messages.append({"role": "assistant", "content": content, "tool_calls": norm})
@@ -799,7 +1205,8 @@ def run(sess, ctx, on_step=None, auto_approve=False):
                 sess.status = state
                 return finish(sess, ctx) if state == "done" else "waiting"
         sess.result = {"cevap": f"{MAX_STEPS} adım sınırına ulaşıldı; soru çözülemedi.", "sql": ctx.last_sql or "",
-                       "varsayimlar": ""}
+                       "varsayimlar": "", "calisti": bool(ctx.last_sql),
+                       "uyari": "Aşağıdaki tablo ve SQL son denemeye ait, cevap değildir." if ctx.last_sql else ""}
         sess.status = "done"
         return finish(sess, ctx)
     except Exception as e:
@@ -815,8 +1222,15 @@ def resume(sess, ctx, answer, on_step=None, auto_approve=False):
     if p["kind"] == "tablo_olustur":
         content = (ctx.tablo_olustur_calistir(p["prep"]) if str(answer).startswith("Onaylandı")
                    else f"Kullanıcı tablo oluşturmayı onaylamadı. Kullanıcının cevabı: {answer}")
+    if p["kind"] == "agir_sorgu":
+        if str(answer).startswith("Onaylandı"):
+            ctx.approved_heavy.add(norm_sql(check_select(p["args"].get("sql"))))
+            content = f"Kullanıcı: {answer}\n" + short(_exec_tool(ctx, "sql_calistir", p["args"]), TOOL_OUTPUT_CHARS)
+        else:
+            content = f"Kullanıcı ağır sorguyu onaylamadı, ÇALIŞTIRILMADI. Kullanıcının cevabı: {answer}"
     sess.messages.append({"role": "tool", "tool_call_id": p["call_id"], "content": content})
-    sess.steps[-1]["cikti"] = f"Kullanıcı: {answer}" + (f"\n{content}" if p["kind"] == "tablo_olustur" else "")
+    sess.steps[-1]["cikti"] = f"Kullanıcı: {answer}" + (f"\n{short(content, 1500)}" if p["kind"] in
+                                                        ("tablo_olustur", "agir_sorgu") else "")
     state = _process_calls(sess, ctx, p["rest"], on_step, auto_approve)
     if state == "done":
         sess.status = "done"
@@ -904,6 +1318,7 @@ def to_excel(df, soru="", sql=""):
 # Sonuç karşılaştırması (Databricks Genie benchmark ve BIRD yaklaşımına benzer):
 #  - Satır sırası önemsiz; kolon adı ve sırası önemsiz (kolonlar içeriğe göre eşlenir).
 #  - Doğru SQL'in her kolonu ajanın sonucunda varsa ve satırlar aynıysa DOĞRU (fazladan kolon serbest).
+#  - İki sonuç da boşsa ya da fark yalnızca yuvarlamaysa İNCELE (otomatik DOĞRU sayılmaz).
 #  - Değilse hücre bazında F1 (BIRD soft-F1 benzeri) hesaplanır: >= 0.9 ise İNCELE, altıysa YANLIŞ.
 #  - Ayrıca: eksik/fazla satır sayısı, tablo isabeti (doğru SQL'in tabloları ajanın SQL'inde var mı), adım ve süre.
 EVAL_SQL = """CREATE TABLE IF NOT EXISTS eval_runs(run_id TEXT, zaman TEXT, kategori TEXT, soru TEXT, sonuc TEXT,
@@ -913,36 +1328,55 @@ TABLE_RE = re.compile(r"\b([A-Z][A-Z0-9_$#]*)\s*\.\s*([A-Z][A-Z0-9_$#]*)\b")
 
 
 def _nv(v):
-    """Karşılaştırma için değer normalleştirme: sayılar 6 anlamlı basamak, boşluklar kırpılır."""
+    """Karşılaştırma için değer normalleştirme: 1000'den büyük sayılar 2 ondalık, küçükler 6 anlamlı basamak."""
     if v is None or (isinstance(v, float) and math.isnan(v)):
         return ""
     if isinstance(v, (int, float)) or type(v).__name__ == "Decimal":
         f = float(v)
-        return str(int(f)) if f == int(f) and abs(f) < 1e15 else f"{f:.6g}"
+        if f == int(f) and abs(f) < 1e15:
+            return str(int(f))
+        if abs(f) < 1000:
+            return f"{f:.6g}"
+        return f"{f:.2f}".rstrip("0").rstrip(".") if abs(f) < 1e15 else f"{f:.6g}"
     if hasattr(v, "isoformat"):
         return v.isoformat()[:19]
     return str(v).strip()
 
 
+def _only_rounding(g, p):
+    """Satır sayısı aynı ve her doğru kolonun karşılığı varsa, fark yalnızca yuvarlama mı (binde 1'den az)?"""
+    def key(col):
+        vals = []
+        for v in col:
+            try:
+                vals.append((1, float(v), ""))
+            except ValueError:
+                vals.append((0, 0.0, v))
+        return sorted(vals)
+    if len(g) != len(p) or not len(g):
+        return False
+    pcols = [key(p.iloc[:, j]) for j in range(p.shape[1])]
+    return all(any(all(a[0] == b[0] and a[2] == b[2] and math.isclose(a[1], b[1], rel_tol=1e-3)
+                       for a, b in zip(key(g.iloc[:, i]), pc)) for pc in pcols) for i in range(g.shape[1]))
+
+
 def compare_results(gold, pred):
-    """(sonuc, f1, eksik_satir, fazla_satir, not) döner."""
+    """(sonuc, f1, eksik_satir, fazla_satir, not) döner. f1 None ise ortalamaya girmez."""
+    import itertools
     from collections import Counter
+    if not len(gold) and not len(pred):
+        return "İNCELE", None, 0, 0, "iki sonuç da boş; doğruluk söylenemez, doğru SQL'i kayıt dönen bir dönemle yaz"
     g = gold.apply(lambda c: c.map(_nv))
     p = pred.apply(lambda c: c.map(_nv))
-    used, mapping = set(), []
-    for gc in g.columns:  # her doğru kolon için aynı değer kümesine sahip ajan kolonu
-        gvals = sorted(g[gc])
-        hit = next((pc for pc in p.columns if pc not in used and sorted(p[pc]) == gvals), None)
-        if hit is None:
-            break
-        used.add(hit)
-        mapping.append(hit)
+    pvals = [sorted(p.iloc[:, j]) for j in range(p.shape[1])]
+    # Her doğru kolon için aynı değerlere sahip ajan kolonları; birden çok aday varsa eşlemeler denenir.
+    cands = [[j for j, v in enumerate(pvals) if v == sorted(g.iloc[:, i])] for i in range(g.shape[1])]
     g_rows = Counter(map(tuple, g.values.tolist()))
-    if len(mapping) == len(g.columns):
-        p_rows = Counter(map(tuple, p[mapping].values.tolist()))
-        if p_rows == g_rows:
-            extra_cols = len(p.columns) - len(g.columns)
-            return "DOĞRU", 1.0, 0, 0, (f"{extra_cols} fazladan kolon" if extra_cols else "aynı sonuç")
+    if len(gold) and all(cands):
+        for m in itertools.islice(itertools.product(*cands), 5000):
+            if len(set(m)) == len(m) and Counter(map(tuple, p.iloc[:, list(m)].values.tolist())) == g_rows:
+                extra_cols = len(p.columns) - len(g.columns)
+                return "DOĞRU", 1.0, 0, 0, (f"{extra_cols} fazladan kolon" if extra_cols else "aynı sonuç")
     gc_ = Counter(v for row in g.values.tolist() for v in row)
     pc_ = Counter(v for row in p.values.tolist() for v in row)
     inter = sum((gc_ & pc_).values())
@@ -952,6 +1386,8 @@ def compare_results(gold, pred):
     eksik, fazla = max(len(g) - len(p), 0), max(len(p) - len(g), 0)
     note = (f"satır {len(p)}/{len(g)}, kolon {len(p.columns)}/{len(g.columns)}; "
             f"hücre örtüşmesi P={prec:.2f} R={rec:.2f}")
+    if f1 < 0.9 and _only_rounding(g, p):
+        return "İNCELE", round(f1, 3), eksik, fazla, "yalnızca yuvarlama farkı olabilir; " + note
     return ("İNCELE" if f1 >= 0.9 else "YANLIŞ"), round(f1, 3), eksik, fazla, note
 
 
@@ -974,7 +1410,7 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
     with _DB_LOCK:
         db.execute(EVAL_SQL)
         db.commit()
-    run_id = dt.datetime.now().strftime("%Y%m%d_%H%M")
+    run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     results = []
     for i, row in enumerate(rows, 1):
         soru, gold, kategori = (list(row) + [""])[:3]
@@ -995,6 +1431,8 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
                     pdf, p_more = fetch_df(conn, check_select(ctx.last_sql), eval_max_rows)
                 (rec["sonuc"], rec["f1"], rec["eksik_satir"], rec["fazla_satir"],
                  rec["notlar"]) = compare_results(gdf, pdf)
+                if (sess.result or {}).get("uyari"):
+                    rec["notlar"] += " | ajan uyarısı: " + short(sess.result["uyari"], 200)
                 if g_more or p_more:
                     rec["notlar"] += f" (uyarı: >{eval_max_rows:,} satırda kesildi)"
         except Exception as e:
