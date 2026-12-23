@@ -109,7 +109,8 @@ def show_result(turn, key):
         return
     if sess.status == "waiting":
         p = sess.pending
-        title = {"plan_onayla": "📋 Plan onayı", "tablo_olustur": "🛠️ Tablo oluşturma onayı"}.get(
+        title = {"plan_onayla": "📋 Plan onayı", "tablo_olustur": "🛠️ Tablo oluşturma onayı",
+                 "agir_sorgu": "⏳ Ağır sorgu onayı"}.get(
             p["kind"], "❓ Ajanın sorusu")
         with st.container(border=True):
             st.markdown(f"**{title}**")
@@ -128,10 +129,12 @@ def show_result(turn, key):
         return
     r = sess.result or {}
     st.markdown(r.get("cevap", ""))
+    if r.get("uyari"):
+        st.warning(r["uyari"])
     if r.get("varsayimlar"):
         st.caption(f"Varsayımlar: {r['varsayimlar']}")
     if r.get("sql"):
-        with st.expander("SQL"):
+        with st.expander("SQL" if r.get("calisti", True) else "SQL (çalıştırılmadı)"):
             st.code(r["sql"], language="sql")
     df = ctx.last_df
     if df is not None:
@@ -154,7 +157,9 @@ def show_result(turn, key):
     show_steps(sess)
     if r.get("sql") and turn.get("fb") is None:
         c1, c2, _ = st.columns([1, 1, 4])
-        if c1.button("👍 Doğru", key=f"good{key}"):
+        # Yalnızca gerçekten çalışmış SQL onaylı kütüphaneye girebilir
+        if c1.button("👍 Doğru", key=f"good{key}", disabled=not r.get("calisti", True),
+                     help=None if r.get("calisti", True) else "Bu SQL çalıştırılmadığı için kaydedilemez."):
             core.save_verified(db, sess.question, r["sql"], r.get("varsayimlar", ""))
             turn["fb"] = "dogru"
             st.rerun()
