@@ -20,6 +20,7 @@ Kurulum: pip install oracledb   (başka paket gerekmez)
 """
 import ast
 import base64
+import bisect
 import csv
 import datetime as dt
 import getpass
@@ -294,16 +295,71 @@ NOT_ALIAS = {"WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "
 NOT_TABLES = {"DUAL", "TABLE", "LATERAL", "THE", "ONLY", "SELECT", "WITH", "VALUES", "XMLTABLE", "JSON_TABLE"}
 
 
+# f-string'deki {değişken} yerine yazılan işaret. Değeri bilinmez; hiçbir zaman gerçek bir ad gibi kaydedilmez.
+PARAM = "X_PARAM"
+BLOCK_RE = re.compile(r"(\(\s*)(?=(?:SELECT|WITH)\b)|[()]|\b(?:UNION|MINUS|INTERSECT|EXCEPT)\b")
+JOIN_USING_RE = re.compile(r"\(([^()]*)\)")
+NESTED_JOIN_RE = re.compile(r"\((?!\s*(?:SELECT|WITH)\b)")
+PARAM_PERIOD_RE = re.compile(r"(?<=_)(?:(?:19|20)\d{2})?(?:X_PARAM)+(?:\d{2}){0,2}(?=_|$)")
 DATE_SUFFIX_RE = re.compile(r"(?<=_)((?:19|20)\d{2})(0[1-9]|1[0-2])((?:0[1-9]|[12]\d|3[01])?)(?=_|$)")
 
 
 def family_of(name):
-    """Dönemsel tablo ailesi: ECL_RESULTS_202504, ECL_RESULTS_20250430 ve dinamik 'ECL_RESULTS_' || donem
-    -> ECL_RESULTS_{DONEM}. Dönem eki yoksa None."""
-    f = DATE_SUFFIX_RE.sub("{DONEM}", name)
+    """Dönemsel tablo ailesi: ECL_RESULTS_202504, ECL_RESULTS_20250430, dinamik 'ECL_RESULTS_' || donem ve
+    f"ECL_RESULTS_{donem}" -> ECL_RESULTS_{DONEM}. Dönem eki yoksa None."""
+    f = DATE_SUFFIX_RE.sub("{DONEM}", PARAM_PERIOD_RE.sub("{DONEM}", name))
     if f.endswith("_"):
         f += "{DONEM}"
     return f if f != name else None
+
+
+def unknown_table(name):
+    """Kaydedilemeyecek ad: tablo değil ya da adın başı f-string değişkeni (hangi tablo olduğu bilinemez)."""
+    return not name or name in NOT_TABLES or name.startswith(PARAM)
+
+
+def match_owners(qual, owners):
+    """Yazılan şemaya uyan şemalar. Şemanın tamamı ya da bir parçası f-string değişkeniyse kalan parçaya bakılır."""
+    if not qual:
+        return set(owners)
+    if qual in owners or PARAM not in qual:
+        return {qual} & set(owners)
+    pat = re.compile(r"[\w$#]+".join(re.escape(p) for p in qual.split(PARAM)))
+    return {o for o in owners if pat.fullmatch(o)}
+
+
+def bind(aliases, alias, table):
+    """Takma adı bir sorgu bloğuna yazar. table=None: tablo değil / bilinmiyor. Çakışırsa belirsiz (None) olur."""
+    aliases[alias] = table if aliases.get(alias, table) == table else None
+
+
+def add_join(joins, t1, c1, t2, c2, maybe1=False, maybe2=False):
+    """maybe: kolonun bu tabloya ait olduğu SQL'den kesin değil ("?KOLON"); resolve_refs katalogla doğrular."""
+    if t1 and t2 and t1 != t2:
+        e1, e2 = (t1[0], t1[1], c1, maybe1), (t2[0], t2[1], c2, maybe2)
+        if (e1[1], e1[2]) > (e2[1], e2[2]):
+            e1, e2 = e2, e1
+        joins.add(tuple(x for q, n, c, maybe in (e1, e2) for x in (q, n, "?" + c if maybe else c)))
+
+
+class UsingChain:
+    """Bir FROM'daki JOIN ... USING zinciri.
+
+    A JOIN B USING(ID) JOIN C USING(K): K'nin A'dan mı B'den mi geldiği SQL'de yazmaz, ikisi de "belki" diye
+    kaydedilir. Aynı kolon daha önce USING ile birleştirildiyse o tabloların hepsinde vardır, kesindir."""
+
+    def __init__(self, first):
+        self.tables, self.merged = list(first), {}
+
+    def join(self, right, cols, joins):
+        for c in cols:
+            left = self.merged.get(c) or [(t, len(self.tables) > 1) for t in self.tables]
+            new = [(t, len(right) > 1) for t in right]
+            for t1, m1 in left:
+                for t2, m2 in new:
+                    add_join(joins, t1, c, t2, c, m1, m2)
+            self.merged[c] = left + new
+        self.tables += right
 
 
 def redact(text):
@@ -332,30 +388,85 @@ def _analyze_regex(sql):
         q, n = (m.group(5), m.group(6)) if m.group(6) else (None, m.group(5))
         target = f"{q}.{n}" if q else n
         refs.add((q, n, "write"))
-    aliases = {}
-    for clause in FROM_RE.findall(s):
-        for item in clause.split(","):
+    if target and unknown_table(n):
+        target, refs = None, set()
+
+    # Sorgu blokları: her parantezli SELECT ve UNION'ın her kolu ayrı blok; takma adlar blok içinde geçerlidir.
+    parent, scopes, starts, cur, stack = [None], [{}], [(0, 0)], 0, []
+
+    def open_block(pos, up):
+        parent.append(up)
+        scopes.append({})
+        starts.append((pos, len(parent) - 1))
+        return len(parent) - 1
+
+    for m in BLOCK_RE.finditer(s):
+        tok = m.group(0)
+        if tok == ")":
+            if stack:
+                back = stack.pop()
+                if back is not None:
+                    cur = back
+                    starts.append((m.end(), cur))
+                    am = ALIAS_RE.match(s, m.end())
+                    if am and am.group(1) not in NOT_ALIAS:
+                        bind(scopes[cur], am.group(1), None)      # FROM (SELECT ...) x
+        elif m.group(1):
+            stack.append(cur)
+            cur = open_block(m.end(), cur)
+        elif tok == "(":
+            stack.append(None)
+        else:
+            cur = open_block(m.end(), parent[cur])
+    positions = [p for p, _ in starts]
+
+    def block_at(pos):
+        return starts[bisect.bisect_right(positions, pos) - 1][1]
+
+    joins, chains, ends = set(), {}, {}
+    for m in FROM_RE.finditer(s):
+        block, tables = block_at(m.start()), []
+        for item in m.group(1).split(","):
             item = item.strip()
             nm = NAME_RE.match(item)
             if not nm:
+                tables.append(None)
                 continue
             q, n = (nm.group(1), nm.group(2)) if nm.group(2) else (None, nm.group(1))
-            if n in NOT_TABLES or q == "X_PARAM" or (q is None and n in ctes):
-                continue
-            if (q, n, "write") not in refs:
+            table = None if unknown_table(n) or (q is None and n in ctes) else (q, n)
+            if table and (q, n, "write") not in refs:
                 refs.add((q, n, "read"))
             am = ALIAS_RE.match(item[nm.end():])
-            names = [n] + ([am.group(1)] if am and am.group(1) not in NOT_ALIAS else [])
-            for a in names:
-                aliases[a] = (q, n) if aliases.get(a, (q, n)) == (q, n) else None  # çakışan alias -> belirsiz
-    joins = set()
-    for a1, c1, a2, c2 in JOIN_EQ_RE.findall(s):
-        t1, t2 = aliases.get(a1), aliases.get(a2)
-        if t1 and t2 and t1 != t2:
-            e1, e2 = (t1[0], t1[1], c1), (t2[0], t2[1], c2)
-            if (e1[1], e1[2]) > (e2[1], e2[2]):
-                e1, e2 = e2, e1
-            joins.add(e1 + e2)
+            bind(scopes[block], am.group(1) if am and am.group(1) not in NOT_ALIAS else n, table)
+            tables.append(table)
+        if m.group(0).startswith("FROM"):
+            chains[block] = UsingChain(tables[-1:])
+        elif m.group(0).startswith("JOIN") and block in chains:
+            gap, k = s[ends[block]:m.start()], 1
+            while k:                          # iç parantezleri at; kalan virgül yeni bir FROM kaynağı demektir
+                gap, k = re.subn(r"\([^()]*\)", " ", gap)
+            if "," in gap:
+                chains[block] = UsingChain([None])
+            um = JOIN_USING_RE.match(s, m.end()) if m.group(1).rstrip().endswith("USING") else None
+            cols = [c.strip().strip('"') for c in um.group(1).split(",")] if um else []
+            chains[block].join(tables[:1], cols, joins)
+            if len(tables) > 1:
+                chains[block] = UsingChain(tables[-1:])
+            elif NESTED_JOIN_RE.match(s, m.end()) and not um:     # JOIN (b JOIN c ...): sıra buradan sonra belirsiz
+                chains[block] = UsingChain([None])
+        ends[block] = m.end()
+
+    def lookup(block, alias):
+        while block is not None:
+            if alias in scopes[block]:
+                return scopes[block][alias]
+            block = parent[block]
+        return None
+
+    for m in JOIN_EQ_RE.finditer(s):
+        a1, c1, a2, c2 = m.groups()
+        block = block_at(m.start())
+        add_join(joins, lookup(block, a1), c1, lookup(block, a2), c2)
     return kind, target, refs, joins
 
 
@@ -397,37 +508,70 @@ def _analyze_sqlglot(sql):
     write_key = None
     if isinstance(write_tbl, exp.Table):
         wq, wn = _tbl_pair(write_tbl)
-        if wn and wn not in NOT_TABLES:
+        if not unknown_table(wn):
             target = f"{wq}.{wn}" if wq else wn
             write_key = (wq, wn)
             refs.add((wq, wn, "write"))
 
-    aliases = {}
-    for tbl in tree.find_all(exp.Table):
-        if tbl is write_tbl:
-            continue
+    # Takma adlar sorgu bloğu bazında tutulur: UNION'ın iki kolu ya da iki CTE aynı takma adı farklı tablolar için
+    # kullanabilir. İç sorgu kendi bloğunda bulamadığı adı bir üst blokta arar (ilişkili alt sorgu).
+    blocks = (exp.Select, exp.Merge, exp.Update, exp.Delete)
+    scopes = {}
+
+    def _table(tbl):
         q, n = _tbl_pair(tbl)
-        if not n or n in NOT_TABLES or q == "X_PARAM" or (q is None and n in ctes):
-            continue
-        if (q, n) != write_key:
-            refs.add((q, n, "read"))
-        alias = (tbl.alias or "").strip('"').upper()
-        for a in ([n] + ([alias] if alias and alias != n else [])):
-            aliases[a] = (q, n) if aliases.get(a, (q, n)) == (q, n) else None
+        return None if tbl is write_tbl or unknown_table(n) or (q is None and n in ctes) else (q, n)
+
+    def _scope(node):
+        return scopes.setdefault(id(node.find_ancestor(*blocks) or tree), {})
+
+    for tbl in tree.find_all(exp.Table):
+        pair = _table(tbl)
+        if pair and pair != write_key:
+            refs.add((*pair, "read"))
+        bind(_scope(tbl), (tbl.alias or tbl.name or "").strip('"').upper(), pair)
+    for sub in tree.find_all(exp.Subquery):
+        if sub.alias and isinstance(sub.parent, (exp.From, exp.Join, exp.Merge)):
+            bind(_scope(sub), sub.alias.strip('"').upper(), None)
+
+    def _lookup(node, alias):
+        block = node.find_ancestor(*blocks)
+        while block is not None:
+            aliases = scopes.get(id(block), {})
+            if alias in aliases:
+                return aliases[alias]
+            block = block.find_ancestor(*blocks)
+        return scopes.get(id(tree), {}).get(alias)
 
     joins = set()
     for eq in tree.find_all(exp.EQ):
         if isinstance(eq.left, exp.Column) and isinstance(eq.right, exp.Column):
             a1, c1 = (eq.left.table or "").strip('"').upper(), (eq.left.name or "").strip('"').upper()
             a2, c2 = (eq.right.table or "").strip('"').upper(), (eq.right.name or "").strip('"').upper()
-            if not (a1 and c1 and a2 and c2):
+            if a1 and c1 and a2 and c2:
+                add_join(joins, _lookup(eq, a1), c1, _lookup(eq, a2), c2)
+
+    def _using(source, joined):
+        """FROM kaynağı ve ona bağlı JOIN'ler -> içindeki tablolar; USING koşullarını joins'e yazar."""
+        if isinstance(source, exp.Table):
+            first = [_table(source)]
+        elif isinstance(source, exp.Subquery) and isinstance(source.this, (exp.Table, exp.Subquery)):
+            first = _using(source.this, [])                       # FROM a JOIN (b JOIN c ...)
+        else:
+            first = [None]
+        chain = UsingChain(first)
+        for j in (source.args.get("joins") or []) + joined:
+            right = _using(j.this, [])
+            if not any(j.args.get(k) for k in ("on", "using", "kind", "side", "method")):
+                chain = UsingChain(right)                         # virgül: FROM x, a JOIN b USING(...)
                 continue
-            t1, t2 = aliases.get(a1), aliases.get(a2)
-            if t1 and t2 and t1 != t2:
-                e1, e2 = (t1[0], t1[1], c1), (t2[0], t2[1], c2)
-                if (e1[1], e1[2]) > (e2[1], e2[2]):
-                    e1, e2 = e2, e1
-                joins.add(e1 + e2)
+            chain.join(right, [(c.name or "").strip('"').upper() for c in j.args.get("using") or []], joins)
+        return chain.tables
+
+    for sel in tree.find_all(exp.Select):
+        frm = sel.args.get("from_") or sel.args.get("from")       # sqlglot sürümüne göre ad değişir
+        if frm is not None:
+            _using(frm.this, sel.args.get("joins") or [])
 
     if not refs and not target:
         return None
@@ -435,7 +579,9 @@ def _analyze_sqlglot(sql):
 
 
 def analyze(sql):
-    """(kind, target, refs, joins) - refs: {(qual|None, name, role)}, joins: {(q1, t1, c1, q2, t2, c2)}"""
+    """(kind, target, refs, joins) - refs: {(qual|None, name, role)}, joins: {(q1, t1, c1, q2, t2, c2)}
+
+    f-string değişkeni qual/name içinde X_PARAM olarak kalır; "?" ile başlayan kolon için bkz. add_join."""
     res = _analyze_sqlglot(sql)
     if res is not None:
         return res
@@ -460,11 +606,15 @@ def sql_from_python(code):
     except (SyntaxError, ValueError):
         return sql_from_text(code)
     out = []
+    # f-string'in sabit parçaları tek başına okunmaz: f"... FROM S.KREDI{ek}" yarım okununca S.KREDI diye olmayan ad çıkar
+    pieces = {id(v) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for v in node.values}
     for node in ast.walk(tree):
+        if id(node) in pieces:
+            continue
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             s = node.value
         elif isinstance(node, ast.JoinedStr):
-            s = "".join(v.value if isinstance(v, ast.Constant) else "X_PARAM" for v in node.values)
+            s = "".join(v.value if isinstance(v, ast.Constant) else PARAM for v in node.values)
         else:
             continue
         if SQL_HINT.search(s):
@@ -782,6 +932,14 @@ def resolve_refs(db):
                 created.setdefault(src, set()).add(n)
 
     def resolve(sid, q, n, role):
+        if PARAM in n and n not in catalog:
+            return None                       # adın bir parçası bilinmiyor: olsa olsa dönemsel ailesi bulunur
+        if q and PARAM in q and q not in catalog.get(n, ()):
+            # Şema f-string değişkeni: ancak katalogda tek aday varsa ve script'in kendi ara tablosu değilse bağlanır
+            hits = match_owners(q, catalog.get(n, ()))
+            if len(hits) == 1 and not any(n in created.get(src, ()) for src in sources.get(sid, [])):
+                return (next(iter(hits)), n)
+            return None
         if q:
             if q in catalog.get(n, ()):
                 return (q, n)
@@ -827,8 +985,8 @@ def resolve_refs(db):
             out.append((sid, hit[0], hit[1], role))
             if f:
                 fam_out.append((sid, hit[0], f, role))
-        elif f and (q in fam_owners.get(f, ()) if q else len(fam_owners.get(f, ())) == 1):
-            fam_out.append((sid, q or next(iter(fam_owners[f])), f, role))  # silinmiş dönem, aile hâlâ var
+        elif f and len(fo := match_owners(q, fam_owners.get(f, ()))) == 1:
+            fam_out.append((sid, next(iter(fo)), f, role))  # silinmiş ya da değişkenle yazılmış dönem, aile var
         elif any(n in created.get(src, ()) for src in sources.get(sid, [])):
             temp += 1
         else:
@@ -837,7 +995,7 @@ def resolve_refs(db):
     db.executemany("INSERT INTO snippet_tables VALUES(?,?,?,?)", out)
     db.executemany("INSERT INTO snippet_families VALUES(?,?,?,?)", fam_out)
 
-    # Join kenarları: sorgulardaki a.x = b.y eşitlikleri, iki kolon da katalogda varsa.
+    # Join kenarları: sorgulardaki a.x = b.y eşitlikleri ve USING kolonları, iki kolon da katalogda varsa.
     # Taraflardan biri script içindeki ara tabloysa (CREATE TABLE X7 AS SELECT ... FROM HIST.CASH_LOANS ...),
     # aynı isimli kolon, ara tablonun kaynak tablolarına kadar geri izlenir (en fazla 4 adım).
     cols = {}
@@ -871,8 +1029,11 @@ def resolve_refs(db):
     edges, together = {}, {}
     for sid, q1, t1, c1, q2, t2, c2 in db.execute("SELECT * FROM snippet_joins").fetchall():
         for src in sources.get(sid, []) or [None]:
-            direct = True
+            direct, m1, m2 = True, c1.startswith("?"), c2.startswith("?")
+            c1, c2 = c1.lstrip("?"), c2.lstrip("?")
             h1, h2 = resolve(sid, q1, t1, "read"), resolve(sid, q2, t2, "read")
+            if (m1 and c1 not in cols.get(h1, ())) or (m2 and c2 not in cols.get(h2, ())):
+                continue                      # USING kolonu bu tablodan gelmiyor
             if not (h1 and c1 in cols.get(h1, ())):
                 c = trace(sid, src, q1, t1, c1)
                 h1, direct = (next(iter(c)) if len(c) == 1 else None), False
