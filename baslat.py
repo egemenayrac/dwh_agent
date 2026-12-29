@@ -8,7 +8,7 @@ import time
 import webbrowser
 
 klasor = os.path.dirname(os.path.abspath(__file__))
-ADRES = "http://localhost:8501"
+ADRES = "http://127.0.0.1:8501"   # yalnızca bu bilgisayardan açılır, ağa kapalı
 
 
 def calisiyor_mu():
@@ -21,7 +21,7 @@ if calisiyor_mu():
     print("Ajan zaten çalışıyor, tarayıcıda açılıyor:", ADRES)
 else:
     p = subprocess.Popen([sys.executable, "-m", "streamlit", "run", os.path.join(klasor, "ajan_app.py"),
-                          "--server.headless", "true", "--server.port", "8501",
+                          "--server.headless", "true", "--server.address", "127.0.0.1", "--server.port", "8501",
                           "--server.fileWatcherType", "none", "--browser.gatherUsageStats", "false"], cwd=klasor)
     with open(os.path.join(klasor, ".ajan_pid"), "w") as f:
         f.write(str(p.pid))

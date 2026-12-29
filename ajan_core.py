@@ -312,7 +312,8 @@ def fanout_checks(sql, is_table, columns_of):
 
     Toplanmış sonuçta (GROUP BY) tekrar eden satır görünmez, ama tutarlar şişmiş olabilir. Bu yüzden aynı
     FROM/JOIN/WHERE üzerinde toplamadan önce COUNT(satır kimliği) ile COUNT(DISTINCT satır kimliği) karşılaştırılır.
-    [{"sql", "kaynaklar": [(alias, tablo)], "olcumler": [(ifade, [alias] | None)]}] döner; None = satır sayımı."""
+    [{"sql", "kaynaklar": [(alias, tablo)], "olcumler": [(ifade, [alias] | None)]}] döner; None = satır sayımı.
+    "sql" None ise join'li toplam var ama kontrol sorgusu yazılamadı (ör. takma adsız alt sorgu)."""
     import sqlglot
     from sqlglot import exp
     tree = sqlglot.parse_one(sql, read="oracle")
@@ -356,6 +357,7 @@ def fanout_checks(sql, is_table, columns_of):
             sources.append((up(alias), name or up(alias)))
             exprs += [f"COUNT({rid})", f"COUNT(DISTINCT {rid})"]
         if not ok:
+            checks.append({"sql": None, "kaynaklar": [], "olcumler": []})
             continue
         aliases = [a for a, _ in sources]
 
@@ -384,6 +386,16 @@ def fanout_checks(sql, is_table, columns_of):
         checks.append({"sql": text, "kaynaklar": sources,
                        "olcumler": [(short(a.sql("oracle"), 80), owners(a)) for a in measures] or [("", None)]})
     return checks
+
+
+def joinli_toplam(sql):
+    """Sorguda satır çoğalmasından etkilenebilecek join'li bir toplam var mı? (Veritabanına gitmez.)"""
+    try:
+        return bool(fanout_checks(sql, lambda t: False, lambda t: set()))
+    except Exception:                      # sqlglot çözemedi: kelimelere bak
+        clean = _strip_literals(sql)
+        return bool(re.search(r"\b(sum|avg|count)\s*\(", clean, re.I)
+                    and re.search(r"\bjoin\b|\bfrom\s+[\w.$#\"]+(\s+\w+)?\s*,", clean, re.I))
 
 
 def fetch_df(conn, sql, max_rows):
@@ -458,7 +470,7 @@ class Ctx:
         self.use_verified = use_verified
         self.last_df, self.last_sql, self.last_more = None, None, False
         self.created = []
-        self.runs = []             # çalışan sorgular: {"no", "sql", "df", "more", "uyari"}
+        self.runs = []             # çalışan sorgular: {"no", "sql", "df", "more", "uyari", "kontrolsuz"}
         self.approved_heavy = set()   # kullanıcının ekrandan onayladığı ağır sorgular
         self._graph = None
 
@@ -770,7 +782,9 @@ class Ctx:
         return None
 
     def cogalma_kontrol(self, sql):
-        """Join'li toplamlarda satır çoğalması. (uyarılar, bilgiler) döner; kontrol edilemezse hata fırlatır."""
+        """Join'li toplamlarda satır çoğalması. (uyarılar, bilgiler) döner; kontrol edilemezse hata fırlatır.
+
+        Bir parça kontrol edilemese de diğerlerinde bulunan şişme uyarısı kaybolmaz."""
         def is_table(t):
             o, n = self.resolve(t)
             row = self.db.execute("SELECT type FROM objects WHERE owner=? AND name=?", (o, n)).fetchone() if o else None
@@ -779,17 +793,13 @@ class Ctx:
         def columns_of(t):
             o, n = self.resolve(t)
             return {r[0] for r in self.db.execute("SELECT column_name FROM columns WHERE owner=? AND table_name=?", (o, n))}
-        warn, info = [], []
+        warn, info, hata = [], [], None
         for c in fanout_checks(sql, is_table, columns_of):
-            agir = self.agir_uyarisi(c["sql"]) if norm_sql(sql) not in self.approved_heavy else None
-            if agir:
-                raise RuntimeError(f"kontrol sorgusu ağır ({agir})")
-            old = getattr(self.conn, "call_timeout", 0)
-            self.conn.call_timeout = CHECK_MAX_SEC * 1000   # kontrol, asıl sorguyu bekletmesin
             try:
-                row = [int(x or 0) for x in fetch_df(self.conn, c["sql"], 1)[0].iloc[0].tolist()]
-            finally:
-                self.conn.call_timeout = old
+                row = self._kontrol_satiri(sql, c["sql"])
+            except Exception as e:
+                hata = hata or e
+                continue
             if not row[0]:
                 continue
             factor = {a: (row[1 + 2 * i] / row[2 + 2 * i] if row[2 + 2 * i] else 1.0)
@@ -808,7 +818,30 @@ class Ctx:
             if rep:
                 info.append("Join sonrası ortalama satır tekrarı: " + ", ".join(rep) + ". Bu tabloların tutarlarını "
                             "bu join'in üstünde toplama.")
+        if hata and not warn:
+            raise hata
         return warn, info
+
+    def _kontrol_satiri(self, sql, kontrol):
+        """Tek bir çoğalma kontrol sorgusunu süre sınırıyla çalıştırıp sayıları döner."""
+        if kontrol is None:
+            raise RuntimeError("bu sorgu biçimi için kontrol yazılamıyor")
+        agir = self.agir_uyarisi(kontrol) if norm_sql(sql) not in self.approved_heavy else None
+        if agir:
+            raise RuntimeError(f"kontrol sorgusu ağır ({agir})")
+        old = getattr(self.conn, "call_timeout", 0)
+        self.conn.call_timeout = CHECK_MAX_SEC * 1000   # kontrol, asıl sorguyu bekletmesin
+        try:
+            return [int(x or 0) for x in fetch_df(self.conn, kontrol, 1)[0].iloc[0].tolist()]
+        finally:
+            self.conn.call_timeout = old
+
+    def _kontrol_isle(self, run_, warn=(), neden=""):
+        """Çoğalma kontrolünün sonucunu sorgu kaydına yazar; cevabın altındaki uyarı buradan gelir.
+
+        "uyari" cevabı geri çevirir (toplam şişmiş), "kontrolsuz" yalnızca gösterilir ve sayılır (bakılamadı)."""
+        run_["uyari"] = "Toplam şişmiş olabilir. " + "; ".join(warn) + "." if warn else ""
+        run_["kontrolsuz"] = neden if neden and joinli_toplam(run_["sql"]) else ""
 
     def sql_calistir(self, sql, amac="", zorla=False):
         """zorla tek başına yetmez: ağır sorgu ancak kullanıcı ekrandan onayladıysa (approved_heavy) çalışır."""
@@ -828,20 +861,22 @@ class Ctx:
         except Exception as e:
             return f"ORACLE HATASI: {str(e)[:600]}"
         sec = time.time() - t0
-        run_ = {"no": len(self.runs) + 1, "sql": s, "df": df, "more": more, "uyari": ""}
+        run_ = {"no": len(self.runs) + 1, "sql": s, "df": df, "more": more, "uyari": "", "kontrolsuz": ""}
         self.runs.append(run_)
         self.last_df, self.last_sql, self.last_more = df, s, more
         head = df.head(MODEL_ROWS).to_string(index=False, max_colwidth=40)
         out = (f"sorgu_no={run_['no']}. {len(df)}{'+ (ilk ' + str(SHOW_ROWS) + ')' if more else ''} satır, "
                f"{len(df.columns)} kolon, {sec:.1f} sn.\nKolonlar: {', '.join(df.columns)}\nİlk satırlar:\n{head}")
         if sec > CHECK_MAX_SEC:
+            self._kontrol_isle(run_, neden=f"sorgu {sec:.0f} saniye sürdüğü için kontrol atlandı")
             return "ÇOĞALMA KONTROLÜ yapılmadı (sorgu uzun sürdü); join'li toplam varsa tekillik_kontrol çağır.\n" + out
         try:
             warn, info = self.cogalma_kontrol(s)
         except Exception as e:
+            self._kontrol_isle(run_, neden=short(str(e), 120))
             return f"ÇOĞALMA KONTROLÜ yapılamadı ({str(e)[:120]}).\n" + out
+        self._kontrol_isle(run_, warn)
         if warn:
-            run_["uyari"] = "Toplam şişmiş olabilir. " + "; ".join(warn) + "."
             return (f"DİKKAT, TOPLAM ŞİŞMİŞ OLABİLİR: {'; '.join(warn)}.\nBu sonucu cevap olarak VERME. Her tabloyu önce "
                     f"kendi CTE'sinde anahtara göre topla, sonra birleştir ya da join koşulunu düzelt.\n" + out)
         return "\n".join([out] + info)
@@ -921,6 +956,9 @@ class Ctx:
                 f"DİKKAT: {n - d} satır fazlalık var; join koşulu ya da tarih filtresi eksik olabilir.")]
         try:
             warn, info = self.cogalma_kontrol(s)
+            for r in self.runs:            # sql_calistir'da atlanan kontrol burada tamamlandı
+                if norm_sql(r["sql"]) == norm_sql(s):
+                    self._kontrol_isle(r, warn)
             out += [f"DİKKAT, TOPLAM ŞİŞMİŞ OLABİLİR: {'; '.join(warn)}."] if warn else []
             out += info or ([] if warn else ["Join'li toplamlarda satır çoğalması YOK."])
         except Exception as e:
@@ -1070,6 +1108,9 @@ def _result(sess, ctx, args):
                 return None, (f"sorgu_no={run_['no']} için {run_['uyari']} Bu sonuçla cevap verme: tabloları ayrı ayrı "
                               f"toplayıp birleştir, yeniden çalıştır ve yeni sorgu_no ile cevap ver.")
             uyari.append(run_["uyari"])
+        elif run_["kontrolsuz"]:
+            uyari.append(f"Toplam kontrol edilemedi: birleştirilen tablolarda aynı satırın birden çok kez sayılıp "
+                         f"sayılmadığına bakılamadı ({run_['kontrolsuz']}). Rakamı kullanmadan önce kontrol et.")
         ctx.last_df, ctx.last_sql, ctx.last_more = run_["df"], run_["sql"], run_["more"]
         sql = run_["sql"]
     else:
@@ -1252,7 +1293,8 @@ def log(sess, ctx):
            "hata": sess.error, "llm_adim": sess.n_llm, "sure_sn": round(time.time() - sess.started, 1),
            "adimlar": [{"arac": s["arac"], "girdi": short(s["girdi"], 2000)} for s in sess.steps],
            "sql": (sess.result or {}).get("sql"),
-           "satir": None if ctx.last_df is None else len(ctx.last_df)}
+           "satir": None if ctx.last_df is None else len(ctx.last_df),
+           "kontrol_edilemedi": [{"sorgu_no": r["no"], "neden": r["kontrolsuz"]} for r in ctx.runs if r["kontrolsuz"]]}
     try:
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1323,8 +1365,16 @@ def to_excel(df, soru="", sql=""):
 #  - Ayrıca: eksik/fazla satır sayısı, tablo isabeti (doğru SQL'in tabloları ajanın SQL'inde var mı), adım ve süre.
 EVAL_SQL = """CREATE TABLE IF NOT EXISTS eval_runs(run_id TEXT, zaman TEXT, kategori TEXT, soru TEXT, sonuc TEXT,
     f1 REAL, tablo_isabet REAL, eksik_satir INTEGER, fazla_satir INTEGER, adim INTEGER, sure_sn REAL,
-    ajan_sql TEXT, notlar TEXT)"""
+    ajan_sql TEXT, notlar TEXT, kontrol_edilemedi INTEGER)"""
 TABLE_RE = re.compile(r"\b([A-Z][A-Z0-9_$#]*)\s*\.\s*([A-Z][A-Z0-9_$#]*)\b")
+
+
+def _eval_tablosu(db):
+    """Ölçüm tablosunu açar; eski bilgi tabanında sonradan eklenen kolonu tamamlar."""
+    db.execute(EVAL_SQL)
+    if "kontrol_edilemedi" not in [r[1] for r in db.execute("PRAGMA table_info(eval_runs)")]:
+        db.execute("ALTER TABLE eval_runs ADD COLUMN kontrol_edilemedi INTEGER")
+    db.commit()
 
 
 def _nv(v):
@@ -1408,8 +1458,7 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
     use_verified=False ile ölçüm sırasında onaylı sorgu sızıntısı (data leakage) engellenir.
     """
     with _DB_LOCK:
-        db.execute(EVAL_SQL)
-        db.commit()
+        _eval_tablosu(db)
     run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     results = []
     for i, row in enumerate(rows, 1):
@@ -1419,7 +1468,8 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
         pred_sql = (sess.result or {}).get("sql", "")
         rec = {"kategori": kategori or "", "soru": soru, "sonuc": "HATA", "f1": 0.0, "tablo_isabet": None,
                "eksik_satir": None, "fazla_satir": None, "adim": sess.n_llm,
-               "sure_sn": round(time.time() - sess.started, 1), "ajan_sql": pred_sql, "notlar": ""}
+               "sure_sn": round(time.time() - sess.started, 1), "ajan_sql": pred_sql, "notlar": "",
+               "kontrol_edilemedi": sum(bool(r["kontrolsuz"]) for r in ctx.runs)}
         try:
             gdf, g_more = fetch_df(conn, check_select(gold), eval_max_rows)
             rec["tablo_isabet"] = table_hit(db, gold, pred_sql)
@@ -1439,10 +1489,10 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
             rec["notlar"] = f"doğru SQL çalışmadı: {str(e)[:150]}"
         results.append(rec)
         with _DB_LOCK:
-            db.execute("INSERT INTO eval_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO eval_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (run_id, dt.datetime.now().isoformat(timespec="seconds"), rec["kategori"], soru, rec["sonuc"],
                         rec["f1"], rec["tablo_isabet"], rec["eksik_satir"], rec["fazla_satir"], rec["adim"],
-                        rec["sure_sn"], pred_sql, rec["notlar"]))
+                        rec["sure_sn"], pred_sql, rec["notlar"], rec["kontrol_edilemedi"]))
             db.commit()
         if on_progress:
             on_progress(i, len(rows), rec)
@@ -1451,9 +1501,9 @@ def evaluate(db, conn, rows, on_progress=None, eval_max_rows=EVAL_MAX_ROWS, use_
 
 def eval_history(db):
     with _DB_LOCK:
-        db.execute(EVAL_SQL)
+        _eval_tablosu(db)
     return pd.read_sql_query("""SELECT run_id AS olcum, COUNT(*) AS soru, SUM(sonuc='DOĞRU') AS dogru,
                                 SUM(sonuc='İNCELE') AS incele, SUM(sonuc='YANLIŞ') AS yanlis, SUM(sonuc='HATA') AS hata,
                                 ROUND(AVG(f1),3) AS ort_f1, ROUND(AVG(tablo_isabet),2) AS tablo_isabet,
-                                ROUND(AVG(sure_sn),0) AS ort_sure_sn
+                                ROUND(AVG(sure_sn),0) AS ort_sure_sn, SUM(kontrol_edilemedi) AS kontrol_edilemedi
                                 FROM eval_runs GROUP BY run_id ORDER BY run_id DESC""", db)
