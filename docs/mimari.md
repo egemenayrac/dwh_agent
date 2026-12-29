@@ -107,7 +107,8 @@ yüzden:
    Script'in kendi oluşturduğu geçici tablolar başka şemalara bağlanmaz. Dönemlik tablo aileleri
    (`X_202410`, `X_202411` → `X_{DONEM}`) tek aile olarak tutulur. `CREATE TABLE AS SELECT` zincirleri en fazla
    4 adım geriye izlenir; geçici tablo üzerinden yapılmış bir join gerçek kaynak tablolara taşınır.
-6. **Çıktılar:** `join_edges` (her join için kanıt sayısı ve kaynak dosyalar), `v_usage` (tablo kaç dosyada
+6. **Çıktılar:** `join_edges` (kolon çifti başına kanıt sayısı), `join_variants` (aynı sorguda birlikte kullanılmış
+   koşullar; müşteri/kefil gibi farklı bağlantılar ayrı kalır), `v_usage` (tablo kaç dosyada
    kullanılmış), `v_lineage` (köken), FTS5 tam metin indeksi ve gözden geçirme için CSV'ler.
 
 Gelinen nokta: tablo referanslarının yaklaşık %54'ü kesin bir katalog tablosuna bağlanıyor, %82'si açıklanabiliyor
@@ -153,7 +154,7 @@ semantik katman pratikleriyle uyumludur.
   adları ve kısaltmalar çok "kelimesel" (CASH_LOAN, DPD, NPL) olduğu için anahtar kelime araması burada güçlü.
   Eş anlamlıları (batık/takip/NPL, gecikme/delay/dpd) modelin kendisi arama kelimesi olarak üretiyor.
 - **Graph:** Bilgi tabanı zaten bir graph: tablolar düğüm, kanıtlı join'ler kenar, köken ilişkileri yönlü kenar.
-  `networkx` ile iki tablo arasındaki en kısa doğrulanmış join yolu bulunuyor. Bu, GraphRAG fikrinin ihtiyacımız olan
+  `networkx` ile iki tablo arasındaki en güçlü kanıtlı join yolu bulunuyor (kod tabloları köprü sayılmaz). Bu, GraphRAG fikrinin ihtiyacımız olan
   kısmı. Ayrı bir graph veritabanı ya da graph neural network gerekmedi.
 - **Embedding:** Bankada `paraphrase-multilingual-mpnet-base-v2` erişilebilir durumda. Anlamsal arama ileride
   eklenebilir. Önce anahtar kelime aramasının nerede yetersiz kaldığını ölçmek istedik.
@@ -200,15 +201,15 @@ döngü (en fazla 30 LLM adımı):
 |---|---|---|
 | `bilgi_ara(kelimeler)` | Tablo adı, yorum ve kart içeriğinde arama yapar. Kullanım sayısına göre sıralar. Ekibin **onaylı sorgularını** ve benzer geçmiş sorguları da döner | Model tablo uydurmasın, önce aday bulsun |
 | `tablo_karti(tablo)` | Kolonlar, profil, kod anlamları, kart özeti, doğrulanmış join'ler | Model sadece kartta gördüğü kolonları kullansın |
-| `join_yolu(t1, t2)` | networkx ile kanıtlı en kısa join yolu ve ON koşulları | Join tahmin edilmesin (en sık hata kaynağı) |
+| `join_yolu(t1, t2)` | Ekibin sorgularında BİRLİKTE kullanılmış ON koşulları (`join_variants`). Farklı scriptlerin koşulları AND ile birleştirilmez, ayrı seçenek olarak verilir. Kod tabloları (LOOKUP, 2.000 satırdan küçük) ve yalnızca tarih eşitlikleri köprü olamaz; istatistikten satır çoğalması uyarısı verir | Join tahmin edilmesin (en sık hata kaynağı) |
 | `koken(tablo)` | Tablonun hangi tablolardan üretildiği | Türetilmiş ve kaynak tabloyu ayırt etmek için |
 | `son_donem(ad)` | Dönemlik tablo ailesinin en güncel dönemi | `X_202410` gibi tablolarda doğru ayı seçmek için |
-| `sql_calistir(sql, amac, zorla)` | Güvenlik kontrolü, EXPLAIN PLAN maliyet kontrolü, çalıştırma. Modele ilk 25 satır, ekrana en fazla 5000 satır | Asıl iş. Ağır sorguda önce uyarır |
-| `tekillik_kontrol(sql, anahtarlar)` | `COUNT(*)` ile `COUNT(DISTINCT anahtar)` karşılaştırması | Join'den kaynaklanan satır çoğalmasını yakalamak için |
+| `sql_calistir(sql, amac, zorla)` | Güvenlik kontrolü, EXPLAIN PLAN maliyet kontrolü, çalıştırma, join'li toplamda otomatik çoğalma kontrolü. Her sorguya `sorgu_no` verir. Modele ilk 25 satır, ekrana en fazla 5000 satır | Asıl iş. Ağır sorguda `zorla=true` çalıştırmaz, kullanıcıya onay ekranı açar |
+| `tekillik_kontrol(sql, anahtarlar)` | Sonuçta `COUNT(*)` ile `COUNT(DISTINCT anahtar)`; ayrıca toplamadan önce her tablonun satırının kaç kez tekrarlandığı (`COUNT(ROWID)` / `COUNT(DISTINCT ROWID)`) | Satır çoğalmasını ve GROUP BY arkasında gizlenen şişmiş toplamı yakalamak için |
 | `plan_onayla(plan)` | Karmaşık sorularda SQL yazmadan önce planı kullanıcıya onaylatır | Yanlış yorumu erkenden yakalamak için (insan döngüde) |
 | `kullaniciya_sor(soru)` | Belirsizlik ya da tablo seçimi için kullanıcıya sorar | Uydurmak yerine sormak için |
 | `tablo_olustur(tablo_adi, sql, aciklama)` | Kullanıcı açıkça isterse SELECT sonucundan kullanıcının kendi şemasında yeni tablo (CTAS). Ekranda SQL gösterilip onay alınmadan çalışmaz | Analistin "şunu tabloya at" ihtiyacı; kontrollü tek yazma işlemi |
-| `cevap_ver(cevap, sql, varsayimlar)` | Nihai cevap, SQL ve varsayımlar | Yapılandırılmış bitiş |
+| `cevap_ver(cevap, sorgu_no, varsayimlar)` | Nihai cevap ve dayandığı sorgu. Ekrandaki tablo, Excel, SQL ve 👍 bu sorgudan gelir; çalışmamış SQL ya da sonuçla uyuşmayan rakam en fazla iki kez geri çevrilir, sonra uyarıyla gösterilir | Yapılandırılmış ve doğrulanabilir bitiş |
 
 ### 5.4 System prompt'un ana kuralları
 
@@ -218,10 +219,10 @@ döngü (en fazla 30 LLM adımı):
 4. Karmaşık soruda (2+ tablo, çok adımlı hesap, dönem karşılaştırması) önce `plan_onayla`.
 5. Emin değilsen `kullaniciya_sor`.
 6. Tarihçe/snapshot tablolarında mutlaka tarih/dönem filtresi (AS_OF_DT, PART_ID).
-7. Join'li sorgularda `tekillik_kontrol`.
+7. "Toplam şişmiş olabilir" uyarısı gelen sonuç kullanılmaz; satır listesi dönen join'lerde `tekillik_kontrol`.
 8. Hata gelirse düzelt, sonucun mantıklı olduğunu kontrol et.
 9. Sadece anlam soruluyorsa SQL çalıştırma.
-10. Kısa Türkçe cevap, nihai SQL ve varsayımlarla `cevap_ver`.
+10. Kısa Türkçe cevap, dayandığı sorgunun `sorgu_no`'su ve varsayımlarla `cevap_ver`.
 
 Ayrıca Oracle sözdizimi kuralları verilir (`FETCH FIRST`, `ADD_MONTHS`, YYYYMMDD sayısal tarihler) ve
 `onayli_bilgiler.txt` "kesin bilgiler" olarak prompt'a eklenir.
@@ -236,8 +237,12 @@ Ayrıca Oracle sözdizimi kuralları verilir (`FETCH FIRST`, `ADD_MONTHS`, YYYYM
 - **Tablo oluşturma (tek yazma işlemi):** `tablo_olustur` yalnızca kullanıcının kendi şemasında, var olmayan bir adla
   `CREATE TABLE ... AS SELECT` çalıştırır. SELECT kısmı aynı kontrollerden geçer, tablo adı katı bir kalıpla doğrulanır,
   SQL ekranda gösterilir ve kullanıcı "Onayla"ya basmadan çalışmaz. Ölçüm modunda kapalıdır.
-- **Ağır sorgu koruması:** EXPLAIN PLAN maliyeti ya da tahmini satır sayısı eşiği aşarsa çalıştırılmaz, model
-  filtre eklemeye ya da kullanıcı onayı almaya yönlendirilir.
+- **Ağır sorgu koruması:** EXPLAIN PLAN maliyeti ya da tahmini satır sayısı eşiği aşarsa çalıştırılmaz. Model
+  `zorla=true` dese bile kullanıcı ekrandan onaylamadan çalışmaz; ölçüm modunda hiç çalışmaz.
+- **Kontrol edilemeyen toplam:** Join'li bir toplamda çoğalma kontrolü hata verir, zaman aşımına uğrar ya da asıl sorgu
+  60 saniyeden uzun sürdüğü için atlanırsa cevap engellenmez, altında "Toplam kontrol edilemedi" uyarısı çıkar. Tek
+  tablolu sorguda uyarı çıkmaz. Kaç kez olduğu `ajan_log.jsonl` ve `eval_runs` içindeki `kontrol_edilemedi` alanında sayılır.
+- **Ağ:** `baslat.py` arayüzü yalnızca `127.0.0.1` üzerinde açar; başka bilgisayarlardan erişilemez.
 - Sorgu zaman aşımı 3 dakika, ekranda en fazla 5000 satır. Tam Excel dışa aktarımı ayrı düğmeyle yapılır (en fazla
   500 bin satır).
 - **Log:** Soru, adımlar, SQL ve süre yazılır. **Veri satırı yazılmaz.**
@@ -278,7 +283,7 @@ görmek. Hissiyatla karar vermemek.
    accuracy, Spider/BIRD standardı):
    - **DOĞRU:** Satırlar aynı. Satır ve kolon sırası ile kolon adları önemsiz, fazladan kolon serbest.
      Kolon eşlemesi değer kümesi üzerinden yapılır.
-   - **İNCELE:** Birebir değil ama hücre bazlı örtüşme F1 ≥ 0.9 (BIRD'ün soft-F1 fikri). İnsan bakmalı.
+   - **İNCELE:** Birebir değil ama hücre bazlı örtüşme F1 ≥ 0.9 (BIRD'ün soft-F1 fikri), fark yalnızca yuvarlama ya da iki sonuç da boş. İnsan bakmalı.
    - **YANLIŞ / HATA:** Farklı sonuç ya da ajan sonuç üretemedi.
 4. Ek metrikler: **tablo isabeti** (doğru SQL'deki gerçek tabloların kaçını ajan da kullandı), eksik/fazla satır,
    adım sayısı, süre.
@@ -295,6 +300,10 @@ görmek. Hissiyatla karar vermemek.
 | INSERT/UPDATE/DELETE/DROP, başka şemaya yazma | Risk. Tek yazma işlemi kontrollü `tablo_olustur` (kendi şemada, yeni tablo, insan onayıyla). |
 | Otomatik mail gönderimi | Yanlış veri dışarı gitmesin. Sadece taslak, insan gönderir. |
 | Vektör veritabanı | Önce anahtar kelime aramasının yetersiz kaldığı yer ölçülecek. |
+| LangGraph | Durup onay bekleme ve kaldığı yerden devam etme zaten var; ek bağımlılık bir şey kazandırmıyor. |
+| MCP sunucusu (rafta) | Bağlanacak bir araç yok. Gerekirse resmi `mcp` paketiyle, yalnızca 5 salt-okunur bilgi tabanı aracıyla eklenir. |
+| 👍 alan sorgudaki join'leri otomatik öğrenmek | Yanlış join tesadüfen doğru sayı verebilir; tek onay kalıcı bilgiye dönüşmemeli. |
+| Yeni web arayüzü, web araması | Ertelendi. Önce Streamlit'in hızı ölçülecek (bkz. bölüm 9). |
 | Çoklu ajan (planlayıcı, SQL yazarı, denetçi ayrı modeller) | Paralel limit 1, 27B model. Tek ajan + kontrol araçları daha öngörülebilir. |
 
 ---
@@ -319,7 +328,41 @@ görmek. Hissiyatla karar vermemek.
 
 ---
 
-## 9. Yararlanılan kaynaklar ve benzer sistemler
+## 9. Kararlar ve sıradaki işler
+
+İki yapay zekâ modelinin (Claude ve Gemini) kod üzerinden yaptığı tartışmada uzlaşılan plan. "Tahmin" yazan eşikler
+ölçülmedi.
+
+**Baştan kabul edilenler (proje sahibinin kararı):** Mevzuat uyumu hedef değil, bu bir yardımcı araç. Ortak ağ klasörü
+güvenli kabul ediliyor. En çok kullanılan tablolarla başlanacak. Ekip kullanırken kod, promptlar ve bilgi tabanı tek
+bilgisayarda kalacak.
+
+1. **Sıra: önce doğruluk.** Yanlış sayı düzeltmeleri, ardından cevabı bilinen 30 gerçek soruyla ölçüm. PD stüdyosu ayrı
+   bir repo olacak.
+   - Ölçümde "kontrol edilemedi" sayısı sıfırsa view'lar için kullanılan `ROW_NUMBER()` sarımına dokunulmaz; değilse
+     yeniden yazılır.
+   - Sonuç yüzde olarak değil "30 soruda X doğru" diye söylenir, çünkü örnek küçük.
+2. **Bilgi tabanındaki eksikler:** `UNION`/CTE içinde çakışan takma adlar, f-string içindeki şema ve dönem (`X_PARAM`),
+   `JOIN ... USING`. Ayrıca sohbetin birden fazla önceki soruyu taşıması, `bilgi_ara`'nın dosya kartlarını, sözlüğü ve
+   👎 notlarını okuması, iş tanımları için `metrikler.yaml`.
+3. **Tablolar:** İlk 25/50/100 tablonun geçmiş sorguların ne kadarını karşıladığı ölçülür, çekirdek liste buna göre
+   seçilir. Bir yıldır kullanılmayanlar çıkar, kod tabloları eklenir. Dönemsel aile başına tek kart yazılır;
+   `bilgi_ara` ve `tablo_karti` da aile kartına bakar ve kartın hangi dönemden yazıldığını söyler.
+4. **Sunum:** Doğruluk rakamı, yakalanan bir şişmiş toplam örneği, `st.graphviz_chart` ile join haritası.
+5. **Hız:** Excel ve ölçüm sekmesi her tıklamada yeniden hesaplanmayacak. Sonra iş bilgisayarında ölçülecek: açılış
+   (F5'ten soru kutusuna) en fazla 10 sn, 3 cevaplı sohbette tıklama en fazla 1 sn (tahmin). Açılış geçemezse önce
+   paketlerin yüklenme süresine bakılır.
+6. **Ekip kullanımı (30 soruluk ölçümden sonra):** Herkes kendi bilgisayarında küçük bir "köprü" çalıştırır, Oracle şifresini
+   yalnızca oraya yazar. Köprü, ajanın `cursor()/execute()` çağrılarını ortak klasör üzerinden alır.
+   - Köprü gelen SQL'i kendisi de `check_select` ile denetler; tablo oluşturma onayı köprünün ekranında alınır.
+   - Sonuç satırları maskelenmez, çünkü maskeleme cevaptaki rakamın kontrolünü bozar.
+   - Ağ portu açıksa arayüz tarayıcıda kalır, oturumlar tek kullanımlık kodla eşleşir; kapalıysa köprüye basit ekran eklenir.
+   - Ağ paylaşımı ancak açık bir ayarla açılır. LLM çağrıları tek kilitle sıraya girer.
+   - Tek gidiş-dönüş 2 saniyeyi aşarsa (tahmin) mesajlar tek pakette toplanır.
+
+---
+
+## 10. Yararlanılan kaynaklar ve benzer sistemler
 
 - Benchmark'lar: **Spider 2.0** (kurumsal ölçekli text-to-SQL), **BIRD** (execution accuracy, soft-F1), DSBench.
 - Endüstri: **Uber QueryGPT** (tablo seçimi ajanları, iş alanı bazlı bağlam), **LinkedIn SQL Bot** (bilgi grafiği +
