@@ -349,7 +349,8 @@ bilgisayarda kalacak.
    seçilir. Bir yıldır kullanılmayanlar çıkar, kod tabloları eklenir. Dönemsel aile başına tek kart yazılır;
    `bilgi_ara` ve `tablo_karti` da aile kartına bakar ve kartın hangi dönemden yazıldığını söyler.
 4. **Sunum:** Doğruluk rakamı, yakalanan bir şişmiş toplam örneği, `st.graphviz_chart` ile join haritası.
-5. **Hız:** Excel ve ölçüm sekmesi her tıklamada yeniden hesaplanmayacak. Sonra iş bilgisayarında ölçülecek: açılış
+5. **Hız:** Excel ve ölçüm sekmesi artık her tıklamada yeniden hesaplanmıyor.
+   İş bilgisayarında ölçülecek (tıklama için `tests/hiz_olc.py`): açılış
    (F5'ten soru kutusuna) en fazla 10 sn, 3 cevaplı sohbette tıklama en fazla 1 sn (tahmin). Açılış geçemezse önce
    paketlerin yüklenme süresine bakılır.
 6. **Ekip kullanımı (30 soruluk ölçümden sonra):** Herkes kendi bilgisayarında küçük bir "köprü" çalıştırır, Oracle şifresini

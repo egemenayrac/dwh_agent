@@ -28,6 +28,14 @@ def get_stats():
         conn.close()
 
 
+@st.cache_data
+def template_excel():
+    buf = io.BytesIO()
+    pd.DataFrame({"soru": ["Ekim 2026 sonu 90+ gecikmedeki nakit kredi sayısı"],
+                  "dogru_sql": ["SELECT COUNT(*) FROM ..."], "kategori": ["gecikme"]}).to_excel(buf, index=False)
+    return buf.getvalue()
+
+
 ss = st.session_state
 if "db" not in ss:
     ss.db = core.open_kb()
@@ -35,6 +43,7 @@ db = ss.db
 ss.setdefault("conn", None)
 ss.setdefault("turns", [])        # her soru: {"sess", "ctx", "fb", "full_xlsx"}
 ss.setdefault("mail_turn", None)
+ss.setdefault("db_cache", {})     # Ölçüm sekmesi: {ad: (bilgi tabanı sürümü, değer)}
 
 # ------------------------------- Sol panel -------------------------------
 with st.sidebar:
@@ -76,6 +85,25 @@ with st.sidebar:
 
 
 # ------------------------------- Yardımcılar -------------------------------
+# Streamlit her tıklamada bu dosyayı baştan çalıştırır; pahalı işler aşağıdaki ikisiyle tekrarlanmaz.
+def result_excel(turn, sql):
+    """Cevabın Excel'i, cevabın kendi kaydında saklanır; tablo ya da SQL değişirse yeniden üretilir."""
+    df, old = turn["ctx"].last_df, turn.get("xlsx")
+    if old is None or old["df"] is not df or old["sql"] != sql:
+        old = turn["xlsx"] = {"df": df, "sql": sql, "data": core.to_excel(df, turn["sess"].question, sql)}
+    return old["data"]
+
+
+def from_db(name, load):
+    """load() sonucunu bilgi tabanına yeni bir kayıt yazılana kadar saklar.
+
+    total_changes bu bağlantının, data_version diğer bağlantıların (başka sekme, kb_builder) yazdıklarında değişir."""
+    version = (db.total_changes, db.execute("PRAGMA data_version").fetchone()[0])
+    if ss.db_cache.get(name, (None,))[0] != version:
+        ss.db_cache[name] = (version, load())
+    return ss.db_cache[name][1]
+
+
 def show_steps(sess, expanded=False):
     if not sess.steps:
         return
@@ -142,7 +170,7 @@ def show_result(turn, key):
         if ctx.last_more:
             st.caption(f"Ekranda ilk {core.SHOW_ROWS:,} satır gösteriliyor.")
         c1, c2 = st.columns(2)
-        c1.download_button("📥 Excel indir (ekrandaki sonuç)", core.to_excel(df, sess.question, r.get("sql", "")),
+        c1.download_button("📥 Excel indir (ekrandaki sonuç)", result_excel(turn, r.get("sql", "")),
                            file_name="sonuc.xlsx", key=f"x{key}")
         if ctx.last_more and ss.conn is not None:
             if turn.get("full_xlsx") is None:
@@ -238,12 +266,9 @@ with tab_olcum:
         "- **YANLIŞ** / **HATA**: farklı sonuç ya da sonuç yok\n\n"
         "Ayrıca tablo isabeti (doğru tabloları seçti mi), adım sayısı ve süre ölçülür. Her ölçüm kaydedilir; "
         "bir değişiklikten (yeni kartlar, prompt) sonra tekrar çalıştırıp iyileşmeyi görebilirsin.")
-    tmpl = io.BytesIO()
-    pd.DataFrame({"soru": ["Ekim 2026 sonu 90+ gecikmedeki nakit kredi sayısı"],
-                  "dogru_sql": ["SELECT COUNT(*) FROM ..."], "kategori": ["gecikme"]}).to_excel(tmpl, index=False)
-    ver_bytes, ver_count = core.export_verified_excel(db)
+    ver_bytes, ver_count = from_db("onayli", lambda: core.export_verified_excel(db))
     b1, b2 = st.columns(2)
-    b1.download_button("📄 Boş şablonu indir", tmpl.getvalue(), file_name="olcum_seti_sablon.xlsx")
+    b1.download_button("📄 Boş şablonu indir", template_excel(), file_name="olcum_seti_sablon.xlsx")
     b2.download_button(f"📥 Onaylı sorguları dışa aktar ({ver_count} sorgu)", ver_bytes,
                        file_name="olcum_seti.xlsx", disabled=ver_count == 0)
     up = st.file_uploader("Ölçüm seti (soru, dogru_sql, isteğe bağlı kategori)", type=["xlsx", "csv"])
@@ -280,11 +305,11 @@ with tab_olcum:
                 buf = io.BytesIO()
                 res.to_excel(buf, index=False)
                 st.download_button("📥 Ölçüm sonucunu indir", buf.getvalue(), file_name=f"olcum_{run_id}.xlsx")
-    hist = core.eval_history(db)
+    hist = from_db("olcum", lambda: core.eval_history(db))
     if len(hist):
         st.markdown("**Önceki ölçümler** (iyileşmeyi buradan takip et)")
         st.dataframe(hist)
-    fb_neg = core.list_feedback(db, sonuc="yanlis", limit=30)
+    fb_neg = from_db("yanlis", lambda: core.list_feedback(db, sonuc="yanlis", limit=30))
     if len(fb_neg):
         with st.expander(f"👎 Kayıtlı hatalı cevap geri bildirimleri ({len(fb_neg)})"):
             st.dataframe(fb_neg)
