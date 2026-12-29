@@ -509,3 +509,140 @@ def test_olcum_sekmesi_yalnizca_yeni_kayitta_okunur(monkeypatch, tmp_path):
     son = okuma()
     at.run()
     assert okuma() == son and not at.exception
+
+
+# ------------------- Kontrol edilemeyen toplam: cevap engellenmez, kullanıcı uyarılır, sayılır -------------------
+TEK_TABLO = "SELECT SUM(BALANCE) T FROM HIST.LOANS"
+JOIN_LISTE = "SELECT l.LOAN_ID, c.SEGMENT_CD FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID"
+DOGRU_JOIN = "SELECT SUM(l.BALANCE) T FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID"
+
+
+def _kontrol_dussun(monkeypatch):
+    """Asıl sorgu çalışır, çoğalma kontrolü zaman aşımına uğrar."""
+    asil = core.fetch_df
+
+    def fetch(conn, sql, max_rows):
+        if "COUNT(DISTINCT" in sql and "ROWID" in sql:
+            raise RuntimeError("DPY-4024: call timeout")
+        return asil(conn, sql, max_rows)
+    monkeypatch.setattr(core, "fetch_df", fetch)
+
+
+def _uzun_sursun(monkeypatch):
+    """Her sorgu CHECK_MAX_SEC'ten uzun sürmüş görünür."""
+    monkeypatch.setattr(core, "CHECK_MAX_SEC", -1)
+
+
+def test_kontrol_edilemeyen_toplam_cevabi_engellemez_ama_uyarir(monkeypatch, tmp_path):
+    for boz, neden in ((_kontrol_dussun, "call timeout"), (_uzun_sursun, "kontrol atlandı")):
+        with monkeypatch.context() as m:
+            boz(m)
+            gercek_log = core.log
+            _senaryo(m, ("sql_calistir", {"sql": DOGRU_JOIN}), ("cevap_ver", {"cevap": "Toplam bakiye 1000 TL.", "sorgu_no": 1}))
+            m.setattr(core, "log", gercek_log)
+            m.setattr(core, "LOG_PATH", str(tmp_path / "log.jsonl"))
+            sess, ctx = core.Session("x"), core.Ctx(_ambar(), _FakeOracle())
+            assert core.run(sess, ctx) == "done"
+            assert sess.n_red == 0 and sess.result["cevap"] == "Toplam bakiye 1000 TL."
+            assert "Toplam kontrol edilemedi" in sess.result["uyari"] and neden in sess.result["uyari"]
+            kayit = json.loads((tmp_path / "log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            assert [k["sorgu_no"] for k in kayit["kontrol_edilemedi"]] == [1]
+
+
+def test_uzun_sorguda_yalnizca_joinli_toplam_uyarilir(monkeypatch):
+    _uzun_sursun(monkeypatch)
+    ctx = core.Ctx(_ambar(), _FakeOracle())
+    for sql, beklenen in ((TEK_TABLO, False), (JOIN_LISTE, False), (DOGRU_JOIN, True),
+                          ("SELECT COUNT(DISTINCT l.LOAN_ID) N FROM HIST.LOANS l JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID", False),
+                          ("SELECT SUM(l.BALANCE) T FROM HIST.LOANS l, EDW.CUSTOMER c WHERE c.CUSTOMER_ID = l.CUSTOMER_ID", True)):
+        assert ctx.sql_calistir(sql).startswith("ÇOĞALMA KONTROLÜ yapılmadı")
+        assert bool(ctx.runs[-1]["kontrolsuz"]) is beklenen and ctx.runs[-1]["uyari"] == "", sql
+
+
+def test_joinli_toplam_sqlglot_cozemezse_kelimelere_bakar(monkeypatch):
+    def coz(*a):
+        raise ValueError("çözülemedi")
+    monkeypatch.setattr(core, "fanout_checks", coz)
+    assert core.joinli_toplam(DOGRU_JOIN)
+    assert core.joinli_toplam("SELECT SUM(l.B) FROM HIST.LOANS l, EDW.CUSTOMER c WHERE l.ID = c.ID")
+    assert not core.joinli_toplam(TEK_TABLO) and not core.joinli_toplam(JOIN_LISTE)
+    assert not core.joinli_toplam("SELECT SUM(BALANCE) FROM HIST.LOANS WHERE NOTLAR = 'join'")
+
+
+def test_kontrol_sorgusu_yazilamayan_toplam_sessiz_gecmez():
+    ctx = core.Ctx(_ambar(), _FakeOracle())
+    ctx.sql_calistir("SELECT SUM(BALANCE) T FROM HIST.LOANS l JOIN (SELECT CUSTOMER_ID CID FROM EDW.CUSTOMER) ON CID = l.CUSTOMER_ID")
+    assert "kontrol yazılamıyor" in ctx.runs[-1]["kontrolsuz"]
+
+
+def test_bir_parca_kontrol_edilemese_de_bulunan_sisme_kaybolmaz(monkeypatch):
+    ctx = core.Ctx(_ambar(), _FakeOracle())
+    asil, sayac = ctx._kontrol_satiri, iter(range(9))
+
+    def ikinci_duser(sql, kontrol):
+        if next(sayac):
+            raise RuntimeError("call timeout")
+        return asil(sql, kontrol)
+    monkeypatch.setattr(ctx, "_kontrol_satiri", ikinci_duser)
+    ctx.sql_calistir(SISEN + " UNION ALL " + SISEN)
+    assert next(sayac) == 2 and "şişmiş" in ctx.runs[-1]["uyari"] and ctx.runs[-1]["kontrolsuz"] == ""
+
+
+def test_tekillik_kontrol_atlanan_kontrolu_tamamlar(monkeypatch):
+    ctx = core.Ctx(_ambar(), _FakeOracle())
+    with monkeypatch.context() as m:
+        _uzun_sursun(m)
+        ctx.sql_calistir(DOGRU_JOIN)
+        ctx.sql_calistir(SISEN)
+    assert all(r["kontrolsuz"] for r in ctx.runs)
+    ctx.tekillik_kontrol(DOGRU_JOIN + ";", ["T"])
+    ctx.tekillik_kontrol(SISEN, ["BRANCH_NAME"])
+    assert not any(r["kontrolsuz"] for r in ctx.runs)
+    assert ctx.runs[0]["uyari"] == "" and "şişmiş" in ctx.runs[1]["uyari"]
+
+
+def test_olcum_kontrol_edilemeyenleri_sayar_ve_eski_tabloyu_tamamlar(monkeypatch):
+    db = _ambar()
+    db.execute(core.EVAL_SQL.replace(", kontrol_edilemedi INTEGER", ""))     # eski sürümle kurulmuş ölçüm tablosu
+    db.execute("INSERT INTO eval_runs(run_id, sonuc) VALUES('20260101_000000', 'DOĞRU')")
+    _kontrol_dussun(monkeypatch)
+    _senaryo(monkeypatch, ("sql_calistir", {"sql": DOGRU_JOIN}), ("cevap_ver", {"cevap": "Toplam bakiye 1000 TL.", "sorgu_no": 1}))
+    _, res = core.evaluate(db, _FakeOracle(), [("Toplam bakiye?", TEK_TABLO, "")])
+    assert res.iloc[0]["sonuc"] == "DOĞRU" and res.iloc[0]["kontrol_edilemedi"] == 1
+    gecmis = core.eval_history(db)
+    assert len(gecmis) == 2 and gecmis.iloc[0]["kontrol_edilemedi"] == 1
+
+
+def test_baslat_yalnizca_bu_bilgisayari_dinler(monkeypatch, tmp_path):
+    import runpy
+    import shutil
+    import socket
+    import subprocess
+    import webbrowser
+    shutil.copy(os.path.join(ROOT, "baslat.py"), tmp_path)       # .ajan_pid repoya yazılmasın
+    komut, acilan, port = [], [], iter([1, 0])                   # önce kapalı, başlatınca açık
+
+    class _Soket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def settimeout(self, sn):
+            pass
+
+        def connect_ex(self, adres):
+            return next(port)
+
+    class _Surec:
+        pid = 1
+
+        def __init__(self, cmd, **k):
+            komut.extend(cmd)
+    monkeypatch.setattr(socket, "socket", _Soket)
+    monkeypatch.setattr(subprocess, "Popen", _Surec)
+    monkeypatch.setattr(webbrowser, "open", acilan.append)
+    runpy.run_path(str(tmp_path / "baslat.py"))
+    assert komut[komut.index("--server.address") + 1] == "127.0.0.1"
+    assert acilan == ["http://127.0.0.1:8501"]

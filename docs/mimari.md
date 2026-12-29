@@ -239,6 +239,10 @@ Ayrıca Oracle sözdizimi kuralları verilir (`FETCH FIRST`, `ADD_MONTHS`, YYYYM
   SQL ekranda gösterilir ve kullanıcı "Onayla"ya basmadan çalışmaz. Ölçüm modunda kapalıdır.
 - **Ağır sorgu koruması:** EXPLAIN PLAN maliyeti ya da tahmini satır sayısı eşiği aşarsa çalıştırılmaz. Model
   `zorla=true` dese bile kullanıcı ekrandan onaylamadan çalışmaz; ölçüm modunda hiç çalışmaz.
+- **Kontrol edilemeyen toplam:** Join'li bir toplamda çoğalma kontrolü hata verir, zaman aşımına uğrar ya da asıl sorgu
+  60 saniyeden uzun sürdüğü için atlanırsa cevap engellenmez, altında "Toplam kontrol edilemedi" uyarısı çıkar. Tek
+  tablolu sorguda uyarı çıkmaz. Kaç kez olduğu `ajan_log.jsonl` ve `eval_runs` içindeki `kontrol_edilemedi` alanında sayılır.
+- **Ağ:** `baslat.py` arayüzü yalnızca `127.0.0.1` üzerinde açar; başka bilgisayarlardan erişilemez.
 - Sorgu zaman aşımı 3 dakika, ekranda en fazla 5000 satır. Tam Excel dışa aktarımı ayrı düğmeyle yapılır (en fazla
   500 bin satır).
 - **Log:** Soru, adımlar, SQL ve süre yazılır. **Veri satırı yazılmaz.**
@@ -296,6 +300,10 @@ görmek. Hissiyatla karar vermemek.
 | INSERT/UPDATE/DELETE/DROP, başka şemaya yazma | Risk. Tek yazma işlemi kontrollü `tablo_olustur` (kendi şemada, yeni tablo, insan onayıyla). |
 | Otomatik mail gönderimi | Yanlış veri dışarı gitmesin. Sadece taslak, insan gönderir. |
 | Vektör veritabanı | Önce anahtar kelime aramasının yetersiz kaldığı yer ölçülecek. |
+| LangGraph | Durup onay bekleme ve kaldığı yerden devam etme zaten var; ek bağımlılık bir şey kazandırmıyor. |
+| MCP sunucusu (rafta) | Bağlanacak bir araç yok. Gerekirse resmi `mcp` paketiyle, yalnızca 5 salt-okunur bilgi tabanı aracıyla eklenir. |
+| 👍 alan sorgudaki join'leri otomatik öğrenmek | Yanlış join tesadüfen doğru sayı verebilir; tek onay kalıcı bilgiye dönüşmemeli. |
+| Yeni web arayüzü, web araması | Ertelendi. Önce Streamlit'in hızı ölçülecek (bkz. bölüm 9). |
 | Çoklu ajan (planlayıcı, SQL yazarı, denetçi ayrı modeller) | Paralel limit 1, 27B model. Tek ajan + kontrol araçları daha öngörülebilir. |
 
 ---
@@ -320,7 +328,42 @@ görmek. Hissiyatla karar vermemek.
 
 ---
 
-## 9. Yararlanılan kaynaklar ve benzer sistemler
+## 9. Kararlar ve sıradaki işler
+
+İki yapay zekâ modelinin (Claude ve Gemini) kod üzerinden yaptığı tartışmada uzlaşılan plan. "Tahmin" yazan eşikler
+ölçülmedi.
+
+**Baştan kabul edilenler (proje sahibinin kararı):** Mevzuat uyumu hedef değil, bu bir yardımcı araç. Ortak ağ klasörü
+güvenli kabul ediliyor. En çok kullanılan tablolarla başlanacak. Ekip kullanırken kod, promptlar ve bilgi tabanı tek
+bilgisayarda kalacak.
+
+1. **Sıra: önce doğruluk.** Yanlış sayı düzeltmeleri, ardından cevabı bilinen 30 gerçek soruyla ölçüm. PD stüdyosu ayrı
+   bir repo olacak.
+   - Ölçümde "kontrol edilemedi" sayısı sıfırsa view'lar için kullanılan `ROW_NUMBER()` sarımına dokunulmaz; değilse
+     yeniden yazılır.
+   - Sonuç yüzde olarak değil "30 soruda X doğru" diye söylenir, çünkü örnek küçük.
+2. **Bilgi tabanındaki eksikler:** `UNION`/CTE içinde çakışan takma adlar, f-string içindeki şema ve dönem (`X_PARAM`),
+   `JOIN ... USING`. Ayrıca sohbetin birden fazla önceki soruyu taşıması, `bilgi_ara`'nın dosya kartlarını, sözlüğü ve
+   👎 notlarını okuması, iş tanımları için `metrikler.yaml`.
+3. **Tablolar:** İlk 25/50/100 tablonun geçmiş sorguların ne kadarını karşıladığı ölçülür, çekirdek liste buna göre
+   seçilir. Bir yıldır kullanılmayanlar çıkar, kod tabloları eklenir. Dönemsel aile başına tek kart yazılır;
+   `bilgi_ara` ve `tablo_karti` da aile kartına bakar ve kartın hangi dönemden yazıldığını söyler.
+4. **Sunum:** Doğruluk rakamı, yakalanan bir şişmiş toplam örneği, `st.graphviz_chart` ile join haritası.
+5. **Hız:** Excel ve ölçüm sekmesi artık her tıklamada yeniden hesaplanmıyor.
+   İş bilgisayarında ölçülecek (tıklama için `tests/hiz_olc.py`): açılış
+   (F5'ten soru kutusuna) en fazla 10 sn, 3 cevaplı sohbette tıklama en fazla 1 sn (tahmin). Açılış geçemezse önce
+   paketlerin yüklenme süresine bakılır.
+6. **Ekip kullanımı (30 soruluk ölçümden sonra):** Herkes kendi bilgisayarında küçük bir "köprü" çalıştırır, Oracle şifresini
+   yalnızca oraya yazar. Köprü, ajanın `cursor()/execute()` çağrılarını ortak klasör üzerinden alır.
+   - Köprü gelen SQL'i kendisi de `check_select` ile denetler; tablo oluşturma onayı köprünün ekranında alınır.
+   - Sonuç satırları maskelenmez, çünkü maskeleme cevaptaki rakamın kontrolünü bozar.
+   - Ağ portu açıksa arayüz tarayıcıda kalır, oturumlar tek kullanımlık kodla eşleşir; kapalıysa köprüye basit ekran eklenir.
+   - Ağ paylaşımı ancak açık bir ayarla açılır. LLM çağrıları tek kilitle sıraya girer.
+   - Tek gidiş-dönüş 2 saniyeyi aşarsa (tahmin) mesajlar tek pakette toplanır.
+
+---
+
+## 10. Yararlanılan kaynaklar ve benzer sistemler
 
 - Benchmark'lar: **Spider 2.0** (kurumsal ölçekli text-to-SQL), **BIRD** (execution accuracy, soft-F1), DSBench.
 - Endüstri: **Uber QueryGPT** (tablo seçimi ajanları, iş alanı bazlı bağlam), **LinkedIn SQL Bot** (bilgi grafiği +

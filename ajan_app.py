@@ -2,7 +2,7 @@
 """
 ajan_app.py - Veri ambarı ajanı, Streamlit arayüzü
 
-Başlatma: Spyder'da baslat.py'yi F5 ile çalıştır (tarayıcıda http://localhost:8501 açılır).
+Başlatma: Spyder'da baslat.py'yi F5 ile çalıştır (tarayıcıda http://127.0.0.1:8501 açılır).
 Mantık ajan_core.py'de; bu dosya sadece ekran.
 """
 import html
