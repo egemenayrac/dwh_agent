@@ -412,3 +412,100 @@ def test_genis_tabloda_joinler_modele_ulasir():
                    [(100 + i, f"RISK_PARAMETRE_KOLONU_{i}", "Kredi risk parametresi açıklaması " * 2) for i in range(150)])
     kart = core.short(core.Ctx(db).tablo_karti("HIST.LOANS"), core.TOOL_OUTPUT_CHARS)
     assert "CUSTOMER_ID = CUSTOMER_ID (1 dosya) YA DA GUARANTOR_ID = CUSTOMER_ID (1 dosya)" in kart
+
+
+# ------------------- Ekran: her tıklamada tekrarlanan işler -------------------
+def _ekran(monkeypatch, tmp_path, *cagrilar):
+    """ajan_app.py'yi tarayıcısız açar; (uygulama, indirme düğmelerinin verdiği dosyalar, çağrı sayıları) döner."""
+    import streamlit as st
+    from streamlit.delta_generator import DeltaGenerator
+    from streamlit.testing.v1 import AppTest
+    monkeypatch.setattr(core, "KB_PATH", str(tmp_path / "kb.sqlite"))
+    hedef = sqlite3.connect(core.KB_PATH)
+    _ambar().backup(hedef)
+    hedef.close()
+    _senaryo(monkeypatch, *cagrilar)
+    monkeypatch.setattr(core, "get_api_key", lambda: "x")
+    dosyalar, sayac = {}, {}
+
+    def say(ad, f):
+        def g(*a, **k):
+            sayac[ad] = sayac.get(ad, 0) + 1
+            return f(*a, **k)
+        return g
+    for ad in ("to_excel", "export_verified_excel", "eval_history", "list_feedback"):
+        monkeypatch.setattr(core, ad, say(ad, getattr(core, ad)))
+    monkeypatch.setattr(DeltaGenerator, "download_button",
+                        lambda self, label, data, key=None, **k: dosyalar.__setitem__(key or label, data))
+    st.cache_data.clear()
+    at = AppTest.from_file(os.path.join(ROOT, "ajan_app.py"), default_timeout=60)
+    at.session_state["conn"] = _FakeOracle()
+    return at.run(), dosyalar, sayac
+
+
+def _soru(sql):
+    return ("sql_calistir", {"sql": sql}), ("cevap_ver", {"cevap": "İstenen liste aşağıdaki tabloda.", "sorgu_no": 1})
+
+
+def test_excel_cevap_basina_bir_kez_uretilir_ve_karismaz(monkeypatch, tmp_path):
+    sorgular = ["SELECT LOAN_ID FROM HIST.LOANS", "SELECT CUSTOMER_ID, SEGMENT_CD FROM EDW.CUSTOMER",
+                "SELECT CARD_NO FROM CARD.CARDS WHERE CARD_NO < 4", "SELECT BRANCH_NAME FROM LOOKUP.LU_BRANCH"]
+    at, dosyalar, sayac = _ekran(monkeypatch, tmp_path, *[c for s in sorgular for c in _soru(s)])
+
+    def kontrol(key, sql):
+        beklenen = core.fetch_df(_FakeOracle(), sql, 100)[0]
+        xls = io.BytesIO(dosyalar[key])
+        pd.testing.assert_frame_equal(pd.read_excel(xls, sheet_name="Sonuc"), beklenen, check_dtype=False)
+        assert pd.read_excel(xls, sheet_name="Sorgu")["Deger"][1] == sql
+    for i, sql in enumerate(sorgular[:3]):
+        at.chat_input[0].set_value("Aynı soru").run()     # soru metni aynı, sonuç farklı
+        assert sayac["to_excel"] == i + 1                 # yeni cevap hemen gelir, eskiler yeniden üretilmez
+    for _ in range(3):
+        at.run()
+    assert not at.exception and sayac["to_excel"] == 3
+    for i, sql in enumerate(sorgular[:3]):
+        kontrol(f"x{i}", sql)
+    # Yeni sohbette ilk sıradaki cevap, eski sohbetin ilk cevabının dosyasını vermemeli
+    next(b for b in at.button if b.label == "Yeni sohbet").click().run()
+    at.chat_input[0].set_value("Aynı soru").run()
+    assert sayac["to_excel"] == 4
+    kontrol("x0", sorgular[3])
+    # Bir cevabın tablosu değişirse dosyası da değişir
+    at.session_state["turns"][0]["ctx"].last_df = pd.DataFrame({"BRANCH_NAME": ["C"]})
+    at.run()
+    assert list(pd.read_excel(io.BytesIO(dosyalar["x0"]))["BRANCH_NAME"]) == ["C"]
+
+
+def test_olcum_sekmesi_yalnizca_yeni_kayitta_okunur(monkeypatch, tmp_path):
+    sql = "SELECT COUNT(*) N FROM HIST.LOANS WHERE BRANCH_CD = 1"
+    cevap = [("sql_calistir", {"sql": sql}), ("cevap_ver", {"cevap": "Bu şubede toplam 5 kredi var.", "sorgu_no": 1})]
+    at, dosyalar, sayac = _ekran(monkeypatch, tmp_path, *cevap, *cevap)
+    okuma = lambda: [sayac[k] for k in ("export_verified_excel", "eval_history", "list_feedback")]  # noqa: E731
+    onayli = lambda: next(len(pd.read_excel(io.BytesIO(v))) for k, v in dosyalar.items()  # noqa: E731
+                          if k.startswith("📥 Onaylı") and f"({n} sorgu)" in k)
+    tablolar = lambda: [d.value for d in at.dataframe]  # noqa: E731
+    at.chat_input[0].set_value("Şube 1'de kaç kredi var?").run()
+    once = okuma()
+    at.run().run()
+    assert okuma() == once
+
+    next(b for b in at.button if b.label == "👍 Doğru").click().run()      # ekrandan onay
+    n = 1
+    assert onayli() == 1 and okuma() != once
+    core.save_feedback(at.session_state["db"], "Yanlış soru", sql)         # aynı bağlantıdan geri bildirim
+    at.run()
+    assert any("notlar" in t and list(t["soru"]) == ["Yanlış soru"] for t in tablolar())
+    core.evaluate(at.session_state["db"], _FakeOracle(), [("Kaç kredi?", sql, "")])   # yeni ölçüm
+    at.run()
+    assert any("olcum" in t and list(t["dogru"]) == [1] for t in tablolar())
+    baska = core.open_kb()                                                 # başka sekmeden yazılan kayıtlar
+    core.save_feedback(baska, "Öbür sekme", sql)
+    core.save_verified(baska, "Öbür sekme", sql)
+    baska.close()
+    at.run()
+    n = 2
+    assert onayli() == 2
+    assert any("notlar" in t and list(t["soru"]) == ["Öbür sekme", "Yanlış soru"] for t in tablolar())
+    son = okuma()
+    at.run()
+    assert okuma() == son and not at.exception

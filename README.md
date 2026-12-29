@@ -24,6 +24,7 @@ Ayrıntılı mimari ve tasarım kararları: [docs/mimari.md](docs/mimari.md)
 | `ajan_core.py` | Araç kullanan ajan döngüsü: bilgi arama, tablo kartı, join yolu, güvenli SQL çalıştırma, tekillik kontrolü, plan onayı, ölçüm. |
 | `ajan_app.py` | Streamlit arayüzü: soru-cevap, onay, Excel, mail talebi, ölçüm. |
 | `baslat.py` / `durdur.py` | Arayüzü Spyder'dan (F5) başlatır / durdurur. |
+| `tests/hiz_olc.py` | Üç cevaplı bir sohbette tek tıklamanın süresini uydurma veriyle ölçer (F5). |
 
 ## Kurulum
 
