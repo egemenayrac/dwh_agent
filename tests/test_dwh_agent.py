@@ -7,6 +7,7 @@ import sqlite3
 import sys
 
 import pandas as pd
+import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -412,6 +413,122 @@ def test_genis_tabloda_joinler_modele_ulasir():
                    [(100 + i, f"RISK_PARAMETRE_KOLONU_{i}", "Kredi risk parametresi açıklaması " * 2) for i in range(150)])
     kart = core.short(core.Ctx(db).tablo_karti("HIST.LOANS"), core.TOOL_OUTPUT_CHARS)
     assert "CUSTOMER_ID = CUSTOMER_ID (1 dosya) YA DA GUARANTOR_ID = CUSTOMER_ID (1 dosya)" in kart
+
+
+# ------------------- Script'lerden kaçırılan join'ler (kb_builder) -------------------
+@pytest.fixture(params=["sqlglot", "regex"])
+def cozumleyici(request, monkeypatch):
+    """Aynı beklenti hem asıl çözümleyicide hem de sqlglot'un okuyamadığı sorgulardaki yedekte sağlanmalı."""
+    if request.param == "regex":
+        monkeypatch.setattr(kb, "_analyze_sqlglot", lambda sql: None)
+    return request.param
+
+
+def _joinler(sql):
+    return kb.analyze(sql)[3]
+
+
+KREDI_MUSTERI = ("EDW", "CUSTOMER", "CUSTOMER_ID", "HIST", "LOANS", "CUSTOMER_ID")
+KART_SUBE = ("CARD", "CARDS", "BRANCH_CD", "LOOKUP", "LU_BRANCH", "BRANCH_CD")
+
+
+def test_ayni_takma_ad_union_ve_cte_icinde_join_kaybettirmez(cozumleyici):
+    a = "SELECT 1 FROM HIST.LOANS a JOIN EDW.CUSTOMER b ON a.CUSTOMER_ID = b.CUSTOMER_ID"
+    b = "SELECT 2 FROM CARD.CARDS a JOIN LOOKUP.LU_BRANCH b ON a.BRANCH_CD = b.BRANCH_CD"
+    for sql in (f"{a} UNION ALL {b}", f"WITH x AS ({a}), y AS ({b}) SELECT * FROM x a JOIN y b ON a.K = b.K",
+                f"SELECT * FROM ({a}) t, ({b}) u", f"CREATE TABLE T1 AS {a} UNION {b}"):
+        assert _joinler(sql) == {KREDI_MUSTERI, KART_SUBE}, sql
+
+
+def test_ic_sorgu_dis_takma_adi_gorur_ama_golgelenen_ad_karismaz(cozumleyici):
+    iliskili = "SELECT 1 FROM HIST.LOANS l WHERE EXISTS (SELECT 1 FROM EDW.CUSTOMER c WHERE c.CUSTOMER_ID = l.CUSTOMER_ID)"
+    assert _joinler(iliskili) == {KREDI_MUSTERI}
+    # İçteki l bir alt sorgu sonucu; dıştaki HIST.LOANS sanılmamalı
+    golge = ("SELECT 1 FROM HIST.LOANS l WHERE EXISTS (SELECT 1 FROM (SELECT ID FROM CARD.CARDS) l "
+             "JOIN EDW.CUSTOMER c ON c.CUSTOMER_ID = l.ID)")
+    assert _joinler(golge) == set()
+
+
+def test_join_using_kaydedilir(cozumleyici):
+    assert _joinler("SELECT 1 FROM HIST.LOANS l JOIN EDW.CUSTOMER c USING (CUSTOMER_ID)") == {KREDI_MUSTERI}
+    assert _joinler("SELECT 1 FROM A.T1 LEFT JOIN A.T2 USING (ID, DT)") == {
+        ("A", "T1", "ID", "A", "T2", "ID"), ("A", "T1", "DT", "A", "T2", "DT")}
+    assert _joinler("SELECT 1 FROM A.T1 JOIN A.T2 USING (ID) JOIN A.T3 USING (ID)") == {
+        ("A", "T1", "ID", "A", "T2", "ID"), ("A", "T1", "ID", "A", "T3", "ID"), ("A", "T2", "ID", "A", "T3", "ID")}
+    # Virgülle yazılan tablo USING'in tarafı değildir
+    assert _joinler("SELECT 1 FROM A.T0, A.T1 JOIN A.T2 USING (ID)") == {("A", "T1", "ID", "A", "T2", "ID")}
+    # Parantezli join'de T1, içteki X koşulunun tarafı değildir
+    assert not any(j[1] == "T1" and "X" in j[2]
+                   for j in _joinler("SELECT 1 FROM A.T1 JOIN (A.T2 JOIN A.T3 USING (X)) USING (Y)"))
+
+
+def _join_kenarlari(db):
+    return set(db.execute("SELECT table1, col1, table2, col2 FROM join_edges"))
+
+
+def test_using_kolonunun_sahibi_katalogla_belirlenir(cozumleyici):
+    db = _ambar()
+    db.execute("DELETE FROM snippets")
+    db.execute("DELETE FROM snippet_sources")
+    # SEGMENT_CD LOANS'ta yok, CUSTOMER'da var
+    db.execute("INSERT INTO objects(owner, name, type, personal) VALUES('LOOKUP','LU_SEGMENT','TABLE',0)")
+    db.execute("INSERT INTO columns(owner, table_name, column_id, column_name) VALUES('LOOKUP','LU_SEGMENT',1,'SEGMENT_CD')")
+    kb.add_snippets(db, ["SELECT 1 FROM HIST.LOANS JOIN EDW.CUSTOMER USING (CUSTOMER_ID) "
+                         "JOIN LOOKUP.LU_SEGMENT USING (SEGMENT_CD)"], "u.sql", "file", "2026-01-01")
+    kb.resolve_refs(db)
+    assert _join_kenarlari(db) == {("CUSTOMER", "CUSTOMER_ID", "LOANS", "CUSTOMER_ID"),
+                                   ("CUSTOMER", "SEGMENT_CD", "LU_SEGMENT", "SEGMENT_CD")}
+    v = [x for x in kb.join_variants(db) if "HIST.LOANS" in (x["t1"], x["t2"])]
+    assert [x["conds"] for x in v] == [[("CUSTOMER_ID", "CUSTOMER_ID")]]
+
+
+def _python_scripti(db, kod, ad="p.py"):
+    kb.add_snippets(db, kb.sql_from_python(kod), ad, "file", "2026-01-01")
+    kb.resolve_refs(db)
+    q = "SELECT st.owner, st.table_name FROM snippet_tables st JOIN snippet_sources ss USING(snippet_id) WHERE ss.source=?"
+    return set(db.execute(q, (ad,)))
+
+
+def test_fstring_semasi_tek_adaysa_tablo_ve_join_korunur(cozumleyici):
+    db = _ambar()
+    db.execute("DELETE FROM snippets")
+    db.execute("DELETE FROM snippet_sources")
+    kod = 'q = f"SELECT 1 FROM {sema}.LOANS l JOIN {sema}.CUSTOMER c ON c.CUSTOMER_ID = l.CUSTOMER_ID WHERE l.X = {x}"'
+    assert _python_scripti(db, kod) == {("HIST", "LOANS"), ("EDW", "CUSTOMER")}
+    assert _join_kenarlari(db) == {("CUSTOMER", "CUSTOMER_ID", "LOANS", "CUSTOMER_ID")}
+
+
+def test_fstring_tahmin_yurutmez(cozumleyici):
+    db = _ambar()
+    db.execute("INSERT INTO objects(owner, name, type, personal) VALUES('TEST','LOANS','TABLE',0)")
+    # İki şemada da LOANS var: hangisi olduğu bilinemez (aynı dosyada HIST geçse bile)
+    assert _python_scripti(db, 'q = f"SELECT 1 FROM {sema}.LOANS l, HIST.BILINEN b"\n') == set()
+    # Şemanın yazılı kısmı aday elemeye yeter
+    assert _python_scripti(db, 'q = f"SELECT 1 FROM HI{ek}.LOANS"', "p1.py") == {("HIST", "LOANS")}
+    # Adın kendisi ya da başı değişken; eki değişken olan ad kısaltılıp başka tablo sanılmaz
+    for i, ad in enumerate(("HIST.{t}", "HIST.{on}_LOANS", "EDW.CUSTOMER{ek}", "{t}")):
+        assert _python_scripti(db, f'q = f"SELECT 1 FROM {ad} WHERE A = 1"', f"q{i}.py") == set(), ad
+    assert _python_scripti(db, 'q = f"CREATE TABLE {hedef} AS SELECT 1 FROM EDW.CUSTOMER"', "w.py") == {("EDW", "CUSTOMER")}
+    # Script'in kendi ara tablosu, başka şemadaki aynı adlı tabloya bağlanmaz
+    kod = 'a = f"CREATE TABLE {s}.CARDS AS SELECT 1 FROM EDW.CUSTOMER"\nb = f"SELECT 1 FROM {s}.CARDS WHERE A = 1"'
+    assert _python_scripti(db, kod, "t.py") == {("EDW", "CUSTOMER")}
+
+
+def test_fstring_donemi_tablo_ailesine_baglanir(cozumleyici):
+    db = _ambar()
+    db.executemany("INSERT INTO objects(owner, name, type, personal) VALUES('HIST',?,'TABLE',0)",
+                   [("ECL_202504",), ("ECL_202505",)])
+    for i, ad in enumerate(("HIST.ECL_{donem}", "{sema}.ECL_{donem}", "HIST.ECL_{yil}{ay}", "HIST.ECL_2025{ay}", "ECL_{donem}")):
+        kaynak = f"d{i}.py"
+        assert _python_scripti(db, f'q = f"SELECT 1 FROM {ad} e WHERE A = 1"', kaynak) == set()  # dönem uydurulmaz
+        assert db.execute("SELECT DISTINCT sf.owner, sf.family FROM snippet_families sf JOIN snippet_sources ss "
+                          "USING(snippet_id) WHERE ss.source=?", (kaynak,)).fetchall() == [("HIST", "ECL_{DONEM}")], ad
+
+
+def test_x_param_iceren_gercek_tablo_adi_bozulmaz(cozumleyici):
+    db = _ambar()
+    db.execute("INSERT INTO objects(owner, name, type, personal) VALUES('EDW','TAX_PARAM','TABLE',0)")
+    assert _python_scripti(db, 'q = "SELECT 1 FROM EDW.TAX_PARAM WHERE A = 1"') == {("EDW", "TAX_PARAM")}
 
 
 # ------------------- Kontrol edilemeyen toplam: cevap engellenmez, kullanıcı uyarılır, sayılır -------------------
